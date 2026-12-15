@@ -84,6 +84,22 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
             .placeholder("What should I do on your screen?", Color::srgb(MUTED))
             .on_edit(|s: &mut State| &mut s.task)
             .on_submit(|s: &mut State, _| s.start())
+    } else if s.phase == Phase::Listening {
+        row()
+            .h(32.)
+            .center_y()
+            .gap(12.)
+            .child(pill::wave())
+            .child(label(
+                if s.display.is_some() && s.hands_free {
+                    "Hearing you…"
+                } else {
+                    "Listening for a command…"
+                },
+                16.,
+                500.,
+                WHITE,
+            ))
     } else {
         label(&s.task.text, 16., 500., WHITE).w_full().h(32.)
     });
