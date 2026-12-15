@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
+import { randomFillSync } from "node:crypto";
 import { createServer } from "node:http";
 import { request } from "node:http";
 import { test } from "node:test";
 import { MAX_BODY_BYTES, type Dependencies, type Handler } from "../src/http.js";
-import { createPlanHandler, validAction } from "../src/plan.js";
+import { actionSchema, createPlanHandler, validAction } from "../src/plan.js";
 import { createTranscribeHandler, validWav } from "../src/transcribe.js";
 
 const env = { VEXEL_TOKEN: "test-token", OPENAI_API_KEY: "test-key" };
@@ -46,6 +47,26 @@ function wav(): Buffer {
   body.write("data", 36);
   body.writeUInt32LE(2, 40);
   return body;
+}
+
+function largeJpeg(): Buffer {
+  const pixel = Buffer.from(
+    "/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAABAAEDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD8qqKKKAP/2Q==",
+    "base64",
+  );
+  const chunks = [pixel.subarray(0, 2)];
+  let remaining = 2 * 1024 * 1024 - pixel.length;
+  // Add legal JPEG comment segments so the fixture remains a decodable image.
+  while (remaining > 0) {
+    const payload = Math.min(remaining - 4, 65_533);
+    const comment = randomFillSync(Buffer.alloc(payload + 4));
+    comment.writeUInt16BE(0xfffe, 0);
+    comment.writeUInt16BE(payload + 2, 2);
+    chunks.push(comment);
+    remaining -= comment.length;
+  }
+  chunks.push(pixel.subarray(2));
+  return Buffer.concat(chunks);
 }
 
 test("plan sends vision and a strict schema, returning only one action", async () => {
@@ -100,6 +121,71 @@ test("all action variants obey the tagged response contract", () => {
   ]) assert.equal(validAction(action), false, JSON.stringify(action));
 });
 
+test("action bounds match the agent and count Unicode characters", () => {
+  for (const action of [
+    { action: "type", text: "a" },
+    { action: "type", text: "😀".repeat(120) },
+    { action: "done", text: "" },
+    { action: "done", text: "😀".repeat(500) },
+    ...[-10, -1, 1, 10].map((lines) => ({ action: "scroll", lines })),
+  ]) assert.equal(validAction(action), true, JSON.stringify(action));
+  for (const action of [
+    { action: "type", text: "" },
+    { action: "type", text: "a".repeat(121) },
+    { action: "type", text: "😀".repeat(121) },
+    { action: "done", text: "a".repeat(501) },
+    { action: "done", text: "😀".repeat(501) },
+    ...[-11, 0, 11].map((lines) => ({ action: "scroll", lines })),
+    ...["\n", "\t", "\u0085", "\u00a0", "\u200b", "\u202e", "\ufe0f", "\u{e0100}"].flatMap(
+      (text) => [{ action: "type", text }, { action: "done", text }],
+    ),
+  ]) assert.equal(validAction(action), false, JSON.stringify(action));
+});
+
+test("OpenAI action schema uses strict objects and supported bounded fields", () => {
+  const variants = actionSchema.anyOf;
+  const [click, type, scroll, press, done] = variants;
+  for (const variant of variants) {
+    assert.equal(variant.additionalProperties, false);
+    assert.deepEqual(variant.required, Object.keys(variant.properties));
+  }
+  assert.deepEqual(click?.properties.action, { type: "string", enum: ["click"] });
+  assert.deepEqual(type?.properties.text, { type: "string", minLength: 1, maxLength: 120 });
+  assert.deepEqual(scroll?.properties.lines, {
+    type: "integer", enum: [-10, -9, -8, -7, -6, -5, -4, -3, -2, -1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+  });
+  assert.deepEqual(press?.properties.key, { type: "string", enum: ["enter", "tab", "escape", "backspace"] });
+  assert.deepEqual(done?.properties.text, { type: "string", maxLength: 500 });
+});
+
+test("plan accepts a 2 MiB screenshot and 50 history entries without regex stack overflow", async () => {
+  const jpeg = largeJpeg();
+  assert.equal(jpeg.length, 2 * 1024 * 1024);
+  const image = jpeg.toString("base64");
+  const history = Array.from({ length: 50 }, (_, index) => `Action ${index}`);
+  let calls = 0;
+  await serve(plan({
+    fetch: async (_url, init) => {
+      calls++;
+      const body = JSON.parse(init?.body as string);
+      assert.equal(body.messages[1].content[1].image_url.url, `data:image/jpeg;base64,${image}`);
+      assert.deepEqual(JSON.parse(body.messages[1].content[0].text).history, history);
+      return completion({ action: "done", text: "Finished" });
+    },
+  }), async (url) => {
+    const response = await fetch(url, { method: "POST", headers, body: JSON.stringify({ ...input, image, history }) });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { action: "done", text: "Finished" });
+    for (const invalid of [`${image.slice(0, -1)}!`, `${image.slice(0, 100)}\n${image.slice(101)}`]) {
+      const rejected = await fetch(url, {
+        method: "POST", headers, body: JSON.stringify({ ...input, image: invalid }),
+      });
+      assert.equal(rejected.status, 400);
+    }
+  });
+  assert.equal(calls, 1);
+});
+
 test("auth, method, configuration, and media type failures do not reach OpenAI", async () => {
   let calls = 0;
   const mock: typeof fetch = async () => { calls++; throw new Error("should not run"); };
@@ -133,7 +219,7 @@ test("plan rejects malformed, extra, oversized, and non-JPEG input before OpenAI
       ...[
         { ...input, task: " " },
         { ...input, task: "x".repeat(4_001) },
-        { ...input, history: Array(21).fill("x") },
+        { ...input, history: Array(51).fill("x") },
         { ...input, history: ["x".repeat(2_001)] },
         { ...input, history: [1] },
         { ...input, extra: true },
@@ -171,6 +257,10 @@ test("chunked uploads cannot bypass the body limit", async () => {
 test("invalid, refused, truncated, and failed model output becomes a safe 502", async () => {
   for (const mock of [
     async () => completion({ action: "click", x: 2, y: 0 }),
+    async () => completion({ action: "type", text: "x".repeat(121) }),
+    async () => completion({ action: "done", text: "x".repeat(501) }),
+    async () => completion({ action: "scroll", lines: 0 }),
+    async () => completion({ action: "scroll", lines: 11 }),
     async () => completion([{ action: "done", text: "x" }]),
     async () => Response.json({ choices: [{ finish_reason: "stop", message: { content: "{" } }] }),
     async () => Response.json({ choices: [{ finish_reason: "stop", message: { refusal: "no" } }] }),
