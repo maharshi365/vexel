@@ -27,6 +27,8 @@ pub struct Frame {
     captured_at: Instant,
     used: AtomicBool,
     foreground: Foreground,
+    #[cfg(windows)]
+    input_targets: InputTargets,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -147,11 +149,17 @@ pub fn capture(display: &Display, for_model: bool) -> Result<Frame, String> {
     ensure_supported_session()?;
     let captured_at = Instant::now();
     let foreground = foreground_identity()?;
+    #[cfg(windows)]
+    let input_targets = InputTargets::read(&foreground)?;
     let monitor = display.monitor()?;
     let image = capture_rgb(&monitor)?;
     check_display(display, &Display::read(&monitor)?)?;
     check_capture_geometry(display, image.dimensions())?;
     check_foreground(&foreground)?;
+    #[cfg(windows)]
+    if input_targets != InputTargets::read(&foreground)? {
+        return Err("Input target changed during capture; capture again".into());
+    }
     let (content_hash, jpeg, jpeg_hash) = if for_model {
         model_frame(&image)?
     } else {
@@ -167,6 +175,8 @@ pub fn capture(display: &Display, for_model: bool) -> Result<Frame, String> {
         captured_at,
         used: AtomicBool::new(false),
         foreground,
+        #[cfg(windows)]
+        input_targets,
     })
 }
 
@@ -200,7 +210,7 @@ impl Frame {
         self.check_local()?;
         check_foreground(&self.foreground)?;
 
-        // Initialize before the final screenshot: permission checks can take time.
+        // Initialize before the final checks: permission checks can take time.
         // Do not open a permission dialog that would itself change the desktop.
         let settings = Settings {
             open_prompt_to_get_permissions: false,
@@ -212,12 +222,14 @@ impl Frame {
             )
         })?;
         let monitor = self.display.monitor()?;
-        let current = capture_rgb(&monitor)?;
-        check_capture_geometry(&self.display, current.dimensions())?;
-        if let Action::Click { x, y } = *action {
-            check_target(&self.original, &current, x, y)?;
-        } else {
-            self.check_content(&current)?;
+        if needs_content_capture(&prepared) {
+            let current = capture_rgb(&monitor)?;
+            check_capture_geometry(&self.display, current.dimensions())?;
+            if let Action::Click { x, y } = *action {
+                check_target(&self.original, &current, x, y)?;
+            } else {
+                self.check_content(&current)?;
+            }
         }
         check_display(&self.display, &Display::read(&monitor)?)?;
         #[cfg(windows)]
@@ -231,12 +243,12 @@ impl Frame {
             }
         }
         self.check_local()?;
-        self.before_input(cancelled)?;
+        self.before_input(&prepared, cancelled)?;
         // Never retry this frame after partial input, even if the backend fails.
         self.used.store(true, Ordering::Relaxed);
         match prepared {
             Prepared::Click(x, y) => {
-                self.before_input(cancelled)?;
+                self.before_input(&prepared, cancelled)?;
                 // Enigo's Windows absolute path normalizes to the primary screen.
                 #[cfg(windows)]
                 if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(x, y) } == 0 {
@@ -246,7 +258,7 @@ impl Frame {
                 input
                     .move_mouse(x, y, enigo::Coordinate::Abs)
                     .map_err(native_error)?;
-                self.before_input(cancelled)?;
+                self.before_input(&prepared, cancelled)?;
                 if input.location().map_err(native_error)? != (x, y) {
                     return Err("Pointer moved away from the click target.".into());
                 }
@@ -257,7 +269,7 @@ impl Frame {
                 // splitting characters or issuing one backend call per character.
                 while !text.is_empty() {
                     let end = text.char_indices().nth(32).map_or(text.len(), |(i, _)| i);
-                    self.before_input(cancelled)?;
+                    self.before_input(&prepared, cancelled)?;
                     input.text(&text[..end]).map_err(native_error)?;
                     text = &text[end..];
                 }
@@ -272,7 +284,7 @@ impl Frame {
                     &Display::read(&Monitor::from_point(x, y).map_err(native_error)?)?,
                 )?;
                 for _ in 0..lines.unsigned_abs() {
-                    self.before_input(cancelled)?;
+                    self.before_input(&prepared, cancelled)?;
                     input
                         .scroll(lines.signum(), Axis::Vertical)
                         .map_err(native_error)?;
@@ -280,7 +292,7 @@ impl Frame {
                 Ok(())
             }
             Prepared::Press(key) => {
-                self.before_input(cancelled)?;
+                self.before_input(&prepared, cancelled)?;
                 input.key(key, Direction::Click)
             }
             Prepared::Done => return Ok(()),
@@ -288,8 +300,21 @@ impl Frame {
         .map_err(|error| format!("Native input failed; capture again before retrying: {error}"))
     }
 
-    fn before_input(&self, cancelled: &AtomicBool) -> Result<(), String> {
+    fn before_input(&self, prepared: &Prepared<'_>, cancelled: &AtomicBool) -> Result<(), String> {
         check_foreground(&self.foreground)?;
+        #[cfg(windows)]
+        {
+            self.input_targets
+                .check(prepared, &InputTargets::read(&self.foreground)?)?;
+            if matches!(prepared, Prepared::Scroll(_)) {
+                let (x, y) = pointer()?;
+                check_display(
+                    &self.display,
+                    &Display::read(&Monitor::from_point(x, y).map_err(native_error)?)?,
+                )?;
+            }
+        }
+        let _ = prepared;
         // Keep this last: foreground inspection may take time.
         check_cancelled(cancelled)
     }
@@ -378,6 +403,57 @@ enum Prepared<'a> {
     Scroll(i32),
     Press(Key),
     Done,
+}
+
+fn needs_content_capture(prepared: &Prepared<'_>) -> bool {
+    cfg!(not(windows)) || matches!(prepared, Prepared::Click(_, _))
+}
+
+#[cfg(windows)]
+#[derive(Debug, PartialEq)]
+struct InputTargets {
+    focus: usize,
+    scroll_window: usize,
+}
+
+#[cfg(windows)]
+impl InputTargets {
+    fn read(foreground: &Foreground) -> Result<Self, String> {
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetGUIThreadInfo, WindowFromPoint, GUITHREADINFO,
+        };
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: info is a live output buffer with its required size set.
+        if unsafe { GetGUIThreadInfo(foreground.thread, &mut info) } == 0 {
+            return Err("Cannot identify Windows keyboard focus; capture again".into());
+        }
+        let (x, y) = pointer()?;
+        Ok(Self {
+            focus: info.hwndFocus as usize,
+            // SAFETY: WindowFromPoint takes a point by value and transfers no ownership.
+            scroll_window: unsafe { WindowFromPoint(POINT { x, y }) } as usize,
+        })
+    }
+
+    fn check(&self, prepared: &Prepared<'_>, current: &Self) -> Result<(), String> {
+        match prepared {
+            Prepared::Type(_) | Prepared::Press(_)
+                if self.focus == 0 || self.focus != current.focus =>
+            {
+                Err("Keyboard focus changed since capture; capture again".into())
+            }
+            Prepared::Scroll(_)
+                if self.scroll_window == 0 || self.scroll_window != current.scroll_window =>
+            {
+                Err("Window under pointer changed since capture; capture again".into())
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 fn prepare<'a>(action: &'a Action, display: &Display) -> Result<Prepared<'a>, String> {
@@ -825,6 +901,11 @@ mod tests {
                 #[cfg(target_os = "windows")]
                 thread: 1,
             },
+            #[cfg(windows)]
+            input_targets: InputTargets {
+                focus: 2,
+                scroll_window: 3,
+            },
         }
     }
 
@@ -875,6 +956,164 @@ mod tests {
         invalid = display();
         invalid.x = i32::MAX;
         assert!(invalid.point(1.0, 0.0).is_err());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "opens a temporary Windows edit control and sends it a test character"]
+    fn typing_survives_unrelated_display_changes() -> Result<(), String> {
+        use std::ptr::null_mut;
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let _dpi = DpiContext::enter()?;
+        let display = Display::at_pointer()?;
+        let (x, y) = display.point(0.5, 0.5)?;
+        // SAFETY: all strings are terminated, the control lives on this test thread.
+        unsafe {
+            let edit = CreateWindowExA(
+                WS_EX_TOPMOST,
+                c"EDIT".as_ptr().cast(),
+                c"".as_ptr().cast(),
+                WS_POPUP | WS_VISIBLE | WS_BORDER,
+                x - 160,
+                y - 50,
+                320,
+                100,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            );
+            assert!(!edit.is_null());
+            struct Popup(windows_sys::Win32::Foundation::HWND);
+            impl Drop for Popup {
+                fn drop(&mut self) {
+                    // SAFETY: this test owns the window on the creating thread.
+                    unsafe { DestroyWindow(self.0) };
+                }
+            }
+            let _popup = Popup(edit);
+            SetForegroundWindow(edit);
+            let pump = || {
+                let mut msg = MSG::default();
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_millis(140) {
+                    while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            pump();
+            if GetForegroundWindow() != edit {
+                let (ox, oy) = pointer()?;
+                assert_eq!(
+                    WindowFromPoint(windows_sys::Win32::Foundation::POINT { x, y }),
+                    edit
+                );
+                let mut input = Enigo::new(&Settings::default()).map_err(native_error)?;
+                assert_ne!(SetCursorPos(x, y), 0);
+                assert_eq!(pointer()?, (x, y));
+                assert_eq!(
+                    WindowFromPoint(windows_sys::Win32::Foundation::POINT { x, y }),
+                    edit
+                );
+                input
+                    .button(Button::Left, Direction::Click)
+                    .map_err(native_error)?;
+                pump();
+                SetCursorPos(ox, oy);
+            }
+            let mut frame = capture(&display, false)?;
+            assert_eq!(frame.foreground.window, edit as usize);
+            // Simulate an animation away from the focused control.
+            for byte in &mut frame.original.as_mut()[..3000] {
+                *byte ^= 255;
+            }
+            frame.execute(&Action::Type { text: "v".into() })?;
+            pump();
+            let mut result = [0u8; 8];
+            GetWindowTextA(edit, result.as_mut_ptr(), 8);
+            assert_eq!(&result[..2], b"v\0");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn content_capture_policy_keeps_click_checks_and_non_windows_fallback() {
+        assert!(needs_content_capture(&Prepared::Click(10, 20)));
+        for prepared in [
+            Prepared::Type("text"),
+            Prepared::Press(Key::Return),
+            Prepared::Scroll(3),
+        ] {
+            assert_eq!(needs_content_capture(&prepared), !cfg!(windows));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_input_guards_reject_redirected_input() {
+        let frame = frame();
+        let stable = InputTargets {
+            focus: 2,
+            scroll_window: 3,
+        };
+        for action in [Prepared::Type("text"), Prepared::Press(Key::Return)] {
+            assert!(frame.input_targets.check(&action, &stable).is_ok());
+            assert!(frame
+                .input_targets
+                .check(
+                    &action,
+                    &InputTargets {
+                        focus: 4,
+                        scroll_window: 3,
+                    },
+                )
+                .unwrap_err()
+                .contains("Keyboard focus"));
+            assert!(frame
+                .input_targets
+                .check(
+                    &action,
+                    &InputTargets {
+                        focus: 2,
+                        scroll_window: 4,
+                    },
+                )
+                .is_ok());
+        }
+        let scroll = Prepared::Scroll(1);
+        assert!(frame.input_targets.check(&scroll, &stable).is_ok());
+        assert!(frame
+            .input_targets
+            .check(
+                &scroll,
+                &InputTargets {
+                    focus: 4,
+                    scroll_window: 3,
+                },
+            )
+            .is_ok());
+        assert!(frame
+            .input_targets
+            .check(
+                &scroll,
+                &InputTargets {
+                    focus: 2,
+                    scroll_window: 4,
+                },
+            )
+            .unwrap_err()
+            .contains("Window under pointer"));
+        let missing = InputTargets {
+            focus: 0,
+            scroll_window: 0,
+        };
+        assert!(missing.check(&Prepared::Type("text"), &missing).is_err());
+        assert!(missing.check(&Prepared::Press(Key::Tab), &missing).is_err());
+        assert!(missing.check(&scroll, &missing).is_err());
+        assert!(missing.check(&Prepared::Click(10, 20), &stable).is_ok());
     }
 
     #[test]
