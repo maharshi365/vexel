@@ -16,7 +16,7 @@ use std::{
 };
 use vexel_agent::{Action, Session};
 use vexel_client::{Client, Recording};
-use vexel_platform::{Frame, capture};
+use vexel_platform::{Frame, capture, capture_for_input};
 use vexel_shortcuts::{Event, Shortcuts};
 
 #[derive(PartialEq, Eq)]
@@ -262,7 +262,11 @@ impl State {
                 if cancel.load(Ordering::Acquire) {
                     return Err("Stopped".to_owned());
                 }
-                let frame = capture()?;
+                let frame = if local_command(&task).is_some() {
+                    capture_for_input()?
+                } else {
+                    capture()?
+                };
                 trace.mark("observe");
                 Ok(Some(frame))
             })();

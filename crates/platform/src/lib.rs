@@ -82,6 +82,15 @@ impl Display {
 }
 
 pub fn capture() -> Result<Frame, String> {
+    observe(true)
+}
+
+/// Local key and scroll commands need a full-resolution guard but no model image.
+pub fn capture_for_input() -> Result<Frame, String> {
+    observe(false)
+}
+
+fn observe(for_model: bool) -> Result<Frame, String> {
     let _guard = DESKTOP.lock().map_err(|_| "Desktop lock poisoned")?;
     let _dpi = DpiContext::enter()?;
     ensure_supported_session()?;
@@ -92,11 +101,15 @@ pub fn capture() -> Result<Frame, String> {
     check_display(&display, &primary_display()?.1)?;
     check_capture_geometry(&display, image.dimensions())?;
     check_foreground(&foreground)?;
-    let jpeg = encode_bounded_jpeg(&image, MAX_JPEG_BYTES)?;
+    let (content_hash, jpeg, jpeg_hash) = if for_model {
+        model_frame(&image)?
+    } else {
+        (hash(image.as_raw()), Vec::new(), hash(&[]))
+    };
     Ok(Frame {
         image_size: image.dimensions(),
-        content_hash: hash(image.as_raw()),
-        jpeg_hash: hash(&jpeg),
+        content_hash,
+        jpeg_hash,
         jpeg,
         display,
         captured_at,
@@ -329,9 +342,28 @@ fn check_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
     Ok(())
 }
 
+type ModelFrame = ([u8; 32], Vec<u8>, [u8; 32]);
+
+fn model_frame(image: &RgbImage) -> Result<ModelFrame, String> {
+    std::thread::scope(|scope| {
+        let guard = scope.spawn(|| hash(image.as_raw()));
+        let jpeg = encode_bounded_jpeg(image, MAX_JPEG_BYTES)?;
+        let jpeg_hash = hash(&jpeg);
+        let content_hash = guard.join().map_err(|_| "Frame verification failed")?;
+        Ok((content_hash, jpeg, jpeg_hash))
+    })
+}
+
 fn encode_bounded_jpeg(image: &RgbImage, max_bytes: usize) -> Result<Vec<u8>, String> {
     let mut reduced;
     let mut current = image;
+    // Bound upload pixels before the first encode. Input coordinates and the
+    // guard still refer to the full display, including on Retina monitors.
+    if image.width().max(image.height()) > 2048 {
+        let (width, height) = fit_dimensions(image.width(), image.height(), 2048);
+        reduced = resize_rgb(image, width, height)?;
+        current = &reduced;
+    }
     loop {
         let mut jpeg = Vec::new();
         #[cfg(target_os = "windows")]
@@ -393,11 +425,16 @@ fn smaller_dimensions(width: u32, height: u32) -> Result<(u32, u32), String> {
         return Err("Cannot fit JPEG within the byte limit".into());
     }
     let target = (u64::from(longest) * 3 / 4).max(1) as u32;
+    Ok(fit_dimensions(width, height, target))
+}
+
+fn fit_dimensions(width: u32, height: u32, target: u32) -> (u32, u32) {
+    let longest = width.max(height);
     let scaled = |dimension| {
         ((u64::from(dimension) * u64::from(target) + u64::from(longest) / 2) / u64::from(longest))
             .max(1) as u32
     };
-    Ok((scaled(width), scaled(height)))
+    (scaled(width), scaled(height))
 }
 
 // xcap uses DEVMODE physical pixels on Windows, but display points on macOS.
@@ -620,13 +657,21 @@ mod tests {
                 "capture CPU pipeline (clone, conversion, hash, JPEG)",
                 || {
                     let rgb = DynamicImage::ImageRgba8(black_box(rgba.clone())).into_rgb8();
-                    let content_hash = hash(rgb.as_raw());
-                    let jpeg = encode_bounded_jpeg(&rgb, MAX_JPEG_BYTES).unwrap();
-                    let jpeg_hash = hash(&jpeg);
-                    (content_hash, jpeg, jpeg_hash)
+                    model_frame(&rgb).unwrap()
                 },
             );
         }
+    }
+
+    #[test]
+    fn model_downscale_keeps_full_size_guard() {
+        let mut image = RgbImage::new(540, 2160);
+        let (guard, jpeg, _) = model_frame(&image).unwrap();
+        let decoded = image::load_from_memory(&jpeg).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (512, 2048));
+        assert_eq!(guard, hash(image.as_raw()));
+        image.put_pixel(539, 2159, image::Rgb([1, 0, 0]));
+        assert_ne!(guard, hash(image.as_raw()));
     }
 
     #[test]
