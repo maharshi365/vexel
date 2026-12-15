@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod pacing;
 mod pill;
 mod view;
 mod voice;
@@ -152,6 +153,7 @@ impl State {
         };
         self.deadline = None;
         self.phase = Phase::Transcribing;
+        let mut trace = pacing::Trace::new();
         self.pill("Transcribing…");
         let wav = match recording.finish() {
             Ok(wav) => wav,
@@ -159,11 +161,13 @@ impl State {
         };
         let cancel = self.cancel.clone();
         let voice = self.voice.clone();
+        trace.mark("audio_finish");
         thread::spawn(move || {
             if cancel.load(Ordering::Acquire) {
                 return;
             }
             let result = voice.transcribe(wav, &cancel);
+            trace.mark("transcribe");
             window.update(move |s, tx| {
                 tx.request_poll();
                 if cancel.load(Ordering::Acquire) {
@@ -180,6 +184,7 @@ impl State {
                             TextEdit::new(&format!("{previous} {text}"))
                         };
                         s.pill(&text);
+                        trace.mark("transcript_ui");
                         s.deadline = Some(Instant::now() + Duration::from_secs(5));
                     }
                 }
@@ -237,24 +242,29 @@ impl State {
             Phase::Planning
         };
         self.hide_overlays();
+        let mut trace = pacing::Trace::new();
         window.hide();
         thread::spawn(move || {
-            // Let the compositor restore the target before observing or checking it.
-            thread::sleep(Duration::from_millis(400));
-            if cancel.load(Ordering::Acquire) {
-                return;
-            }
             let mut performed = None;
             let result = (|| {
+                pacing::after_hide(|| window.is_visible(), &cancel)?;
+                trace.mark("hide");
                 if let Some((frame, action)) = approved {
                     frame.execute_checked(&action, &cancel)?;
+                    trace.mark("verify_and_dispatch");
+                    if local_command(&task).is_some() {
+                        return Ok(None);
+                    }
                     performed = Some(action);
-                    thread::sleep(Duration::from_millis(400));
+                    pacing::after_input(|| frame.changed(), &cancel)?;
+                    trace.mark("wait_for_change");
                 }
                 if cancel.load(Ordering::Acquire) {
                     return Err("Stopped".to_owned());
                 }
-                capture()
+                let frame = capture()?;
+                trace.mark("observe");
+                Ok(Some(frame))
             })();
             window.update(move |s, tx| {
                 tx.request_poll();
@@ -262,7 +272,8 @@ impl State {
                     return;
                 }
                 let frame = match result {
-                    Ok(frame) => frame,
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => return s.reset("Local action sent."),
                     Err(e) => return s.reset(e),
                 };
                 let Some(session) = &mut s.session else {
@@ -270,9 +281,6 @@ impl State {
                 };
                 if let Some(action) = performed {
                     session.record_success(&action);
-                    if local_command(&task).is_some() {
-                        return s.reset(format!("Local action sent: {}", action.label()));
-                    }
                 }
                 let history = session.history().to_vec();
                 s.phase = Phase::Planning;
@@ -290,17 +298,20 @@ impl State {
                     return;
                 }
                 s.pill(&task);
+                trace.mark("prepare_request");
                 thread::spawn(move || {
                     if cancel.load(Ordering::Acquire) {
                         return;
                     }
                     let next = Client::from_env()
                         .and_then(|client| client.plan(&task, &frame.jpeg, &history));
+                    trace.mark("plan");
                     window.update(move |s, tx| {
                         tx.request_poll();
                         if cancel.load(Ordering::Acquire) {
                             return;
                         }
+                        trace.mark("dispatch_result");
                         match next {
                             Err(e) => s.reset(e),
                             Ok(Action::Done { text }) => s.reset(text),
