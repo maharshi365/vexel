@@ -1,0 +1,11 @@
+[package]
+name = "vexel-platform"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+vexel-agent = { path = "../agent" }
+enigo = "0.6.1"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+sha2 = "0.10"
+xcap = "0.9.11"
