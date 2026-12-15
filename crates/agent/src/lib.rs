@@ -1,10 +1,7 @@
-use std::time::{Duration, Instant};
-
 use serde::{Deserialize, Serialize};
 
 pub const MAX_STEPS: usize = 50;
 pub const MAX_REPEATS: usize = 3;
-pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
@@ -125,17 +122,11 @@ fn hidden(c: char) -> bool {
         )
 }
 
-struct Pending {
-    action: Action,
-    proposed_at: Instant,
-}
-
 pub struct Session {
     task: String,
-    pending: Option<Pending>,
     history: Vec<String>,
     steps: usize,
-    last_approved: Option<Action>,
+    last_attempt: Option<Action>,
     repeats: usize,
     stopped: bool,
 }
@@ -144,16 +135,15 @@ impl Session {
     pub fn new(task: String) -> Self {
         Self {
             task,
-            pending: None,
             history: Vec::new(),
             steps: 0,
-            last_approved: None,
+            last_attempt: None,
             repeats: 0,
             stopped: false,
         }
     }
 
-    pub fn propose(&mut self, action: Action) -> Result<(), String> {
+    pub fn begin_step(&mut self, action: &Action) -> Result<(), String> {
         if self.stopped {
             return Err("Session is stopped.".into());
         }
@@ -161,47 +151,19 @@ impl Session {
         if self.steps >= MAX_STEPS {
             return Err(format!("Session reached the limit of {MAX_STEPS} steps."));
         }
-        if self.pending().is_some() {
-            return Err("An action is already waiting for approval.".into());
-        }
-        if self.last_approved.as_ref() == Some(&action) && self.repeats >= MAX_REPEATS {
+        if self.last_attempt.as_ref() == Some(action) && self.repeats >= MAX_REPEATS {
             return Err(format!(
                 "The same action cannot repeat more than {MAX_REPEATS} times."
             ));
         }
-        self.pending = Some(Pending {
-            action,
-            proposed_at: Instant::now(),
-        });
-        Ok(())
-    }
-
-    pub fn approve(&mut self) -> Result<Action, String> {
-        if self.stopped {
-            return Err("Session is stopped.".into());
-        }
-        let pending = self
-            .pending
-            .take()
-            .ok_or_else(|| "No action is waiting for approval.".to_string())?;
-        if pending.proposed_at.elapsed() >= APPROVAL_TIMEOUT {
-            return Err("Approval expired. Propose the action again.".into());
-        }
-        if self.last_approved.as_ref() == Some(&pending.action) {
+        if self.last_attempt.as_ref() == Some(action) {
             self.repeats += 1;
         } else {
             self.repeats = 1;
         }
         self.steps += 1;
-        self.last_approved = Some(pending.action.clone());
-        Ok(pending.action)
-    }
-
-    pub fn pending(&self) -> Option<&Action> {
-        self.pending
-            .as_ref()
-            .filter(|pending| pending.proposed_at.elapsed() < APPROVAL_TIMEOUT)
-            .map(|pending| &pending.action)
+        self.last_attempt = Some(action.clone());
+        Ok(())
     }
 
     pub fn history(&self) -> &[String] {
@@ -217,7 +179,6 @@ impl Session {
     }
 
     pub fn stop(&mut self) {
-        self.pending = None;
         self.stopped = true;
     }
 }
@@ -360,8 +321,8 @@ mod tests {
                 "{c:?}"
             );
             let mut session = session();
-            assert!(session.propose(Action::Type { text }).is_err(), "{c:?}");
-            assert!(session.pending().is_none());
+            assert!(session.begin_step(&Action::Type { text }).is_err(), "{c:?}");
+            assert_eq!(session.steps, 0);
         }
     }
 
@@ -420,60 +381,41 @@ mod tests {
     }
 
     #[test]
-    fn approval_consumes_the_exact_pending_action_once() {
+    fn begin_step_counts_attempts_without_recording_success() {
         let mut session = session();
         let action = press("enter");
-        session.propose(action.clone()).unwrap();
-        assert_eq!(session.pending(), Some(&action));
-        assert!(session.propose(press("tab")).is_err());
-        assert_eq!(session.approve().unwrap(), action);
-        assert!(session.pending().is_none());
-        assert!(session.approve().is_err());
+        session.begin_step(&action).unwrap();
+        assert_eq!(session.steps, 1);
+        assert_eq!(session.last_attempt, Some(action));
+        session.begin_step(&press("tab")).unwrap();
+        assert_eq!(session.steps, 2);
         assert!(session.history().is_empty());
     }
 
     #[test]
-    fn invalid_proposals_do_not_replace_pending_actions() {
+    fn invalid_actions_do_not_count_or_reset_repeats() {
         let mut session = session();
-        session.propose(press("enter")).unwrap();
-        assert!(session.propose(press("unsupported")).is_err());
-        assert_eq!(session.approve().unwrap(), press("enter"));
-    }
-
-    #[test]
-    fn expired_approvals_are_hidden_and_consumed() {
-        let mut session = session();
-        session.propose(press("enter")).unwrap();
-        session.pending.as_mut().unwrap().proposed_at = Instant::now() - APPROVAL_TIMEOUT;
-        assert!(session.pending().is_none());
-        assert!(session.approve().unwrap_err().contains("expired"));
-        assert!(session.approve().is_err());
+        assert!(session.begin_step(&press("unsupported")).is_err());
         assert_eq!(session.steps, 0);
-        session.propose(press("tab")).unwrap();
-        assert_eq!(session.approve().unwrap(), press("tab"));
+        for _ in 0..MAX_REPEATS {
+            session.begin_step(&press("enter")).unwrap();
+        }
+        assert!(session.begin_step(&press("unsupported")).is_err());
+        assert_eq!(session.steps, MAX_REPEATS);
+        assert!(session.begin_step(&press("enter")).is_err());
     }
 
     #[test]
-    fn a_new_proposal_can_replace_an_expired_one() {
-        let mut session = session();
-        session.propose(press("enter")).unwrap();
-        session.pending.as_mut().unwrap().proposed_at = Instant::now() - APPROVAL_TIMEOUT;
-        session.propose(press("tab")).unwrap();
-        assert_eq!(session.approve().unwrap(), press("tab"));
-    }
-
-    #[test]
-    fn repeated_approvals_are_limited_even_without_success_records() {
+    fn repeated_attempts_are_limited_even_without_success_records() {
         let mut session = session();
         for _ in 0..MAX_REPEATS {
-            session.propose(press("enter")).unwrap();
-            session.approve().unwrap();
+            session.begin_step(&press("enter")).unwrap();
         }
-        assert!(session.propose(press("enter")).is_err());
-        session.propose(press("tab")).unwrap();
-        session.approve().unwrap();
-        session.propose(press("enter")).unwrap();
-        assert_eq!(session.approve().unwrap(), press("enter"));
+        assert!(session.begin_step(&press("enter")).is_err());
+        assert_eq!(session.steps, MAX_REPEATS);
+        session.begin_step(&press("tab")).unwrap();
+        session.begin_step(&press("enter")).unwrap();
+        assert_eq!(session.repeats, 1);
     }
 
     #[test]
@@ -481,23 +423,21 @@ mod tests {
         let mut session = session();
         for i in 0..MAX_STEPS {
             session
-                .propose(press(if i % 2 == 0 { "enter" } else { "tab" }))
+                .begin_step(&press(if i % 2 == 0 { "enter" } else { "tab" }))
                 .unwrap();
-            session.approve().unwrap();
         }
-        assert!(session.propose(press("escape")).is_err());
-        assert!(session.approve().is_err());
+        assert!(session.begin_step(&press("escape")).is_err());
+        assert_eq!(session.steps, MAX_STEPS);
     }
 
     #[test]
-    fn stop_discards_pending_and_prevents_further_actions() {
+    fn stop_prevents_further_actions() {
         let mut session = session();
-        session.propose(press("enter")).unwrap();
+        session.begin_step(&press("enter")).unwrap();
         session.stop();
         session.stop();
-        assert!(session.pending().is_none());
-        assert!(session.approve().is_err());
-        assert!(session.propose(press("tab")).is_err());
+        assert!(session.begin_step(&press("tab")).is_err());
+        assert_eq!(session.steps, 1);
     }
 
     #[test]
@@ -517,9 +457,8 @@ mod tests {
         let action = Action::Done {
             text: "Finished".into(),
         };
-        session.propose(action.clone()).unwrap();
-        assert_eq!(session.approve().unwrap(), action);
-        session.propose(press("tab")).unwrap();
-        assert_eq!(session.approve().unwrap(), press("tab"));
+        session.begin_step(&action).unwrap();
+        session.begin_step(&press("tab")).unwrap();
+        assert_eq!(session.steps, 2);
     }
 }

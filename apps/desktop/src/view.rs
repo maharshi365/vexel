@@ -152,7 +152,6 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
         Phase::Listening => ("Listening", "Pause after speaking to run, or press Run."),
         Phase::Transcribing => ("Transcribing", "Starting your command…"),
         Phase::Planning => ("Reviewing screen", "Waiting for the next step."),
-        Phase::Approval => ("Approve this action?", s.message.as_str()),
         Phase::Executing => ("Applying action", s.message.as_str()),
     };
     content = content.child(
@@ -162,10 +161,6 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
             .child(label(heading, 14., 600., MINT))
             .child(label(detail, 14., 400., WHITE).w_full().wrap()),
     );
-    if s.phase == Phase::Approval {
-        content =
-            content.child(row().child(button("approve", "Approve once", true, State::approve)));
-    }
     content.child(el().grow(1.)).child(
         col()
             .gap(9.)

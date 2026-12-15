@@ -75,12 +75,10 @@ fn live_budget_workflow() -> Result<(), String> {
         "find the budget in my project notes"
     );
     let mut session = Session::new(task);
-    let (action, review) = Client::from_env()?.plan(session.task(), &jpeg, session.history())?;
-    assert!(!review, "Navigation should run without a review prompt");
+    let action = Client::from_env()?.plan(session.task(), &jpeg, session.history())?;
     let planned = start.elapsed();
-    session.propose(action)?;
+    session.begin_step(&action)?;
     assert!(ui.state().is_none());
-    let action = session.approve()?;
     let Action::Click { x, y } = action else {
         return Err("Expected a click on the budget note.".into());
     };
@@ -92,7 +90,7 @@ fn live_budget_workflow() -> Result<(), String> {
     assert_eq!(*ui.state(), Some(1), "Wrong note at ({x}, {y})");
     session.record_success(&action);
     session.stop();
-    assert!(session.approve().is_err());
+    assert!(session.begin_step(&action).is_err());
     eprintln!(
         "Hex {speech:?}, planning {:?}, verified click ({x}, {y}) in {:?}",
         planned - speech,

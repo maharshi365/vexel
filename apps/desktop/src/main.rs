@@ -27,7 +27,6 @@ enum Phase {
     Listening,
     Transcribing,
     Planning,
-    Approval,
     Executing,
 }
 
@@ -55,7 +54,6 @@ struct State {
     phase: Phase,
     message: String,
     session: Option<Session>,
-    frame: Option<Frame>,
     recording: Option<Recording>,
     hands_free: bool,
     voice: voice::Voice,
@@ -77,7 +75,6 @@ impl State {
             phase: Phase::Idle,
             message: String::new(),
             session: None,
-            frame: None,
             recording: None,
             hands_free: false,
             voice: voice::Voice::discover(),
@@ -112,7 +109,6 @@ impl State {
         if let Some(mut session) = self.session.take() {
             session.stop();
         }
-        self.frame = None;
         self.display = None;
         self.recording = None;
         self.deadline = None;
@@ -318,29 +314,23 @@ impl State {
         self.session = Some(Session::new(self.task.text.trim().to_string()));
         self.turn(None);
     }
-    fn approve(&mut self) {
-        if self.phase != Phase::Approval || self.fixture {
-            return;
-        }
-        let (Some(session), Some(frame)) = (&mut self.session, self.frame.take()) else {
+    fn turn(&mut self, step: Option<(Frame, Action)>) {
+        let (Some(window), Some(session)) = (self.window.clone(), self.session.as_mut()) else {
             return;
         };
-        match session.approve() {
-            Ok(action) => self.turn(Some((frame, action))),
-            Err(e) => self.reset(e),
+        if let Some((_, action)) = &step {
+            if let Err(e) = session.begin_step(action) {
+                return self.reset(e);
+            }
+            self.message = action.label();
         }
-    }
-    fn turn(&mut self, approved: Option<(Frame, Action)>) {
-        let (Some(window), Some(session)) = (self.window.clone(), self.session.as_ref()) else {
-            return;
-        };
         let task = session.task().to_owned();
         let Some(display) = self.display.clone() else {
             return self.reset("No display selected.");
         };
         let cancel = self.cancel.clone();
         self.deadline = None;
-        self.phase = if approved.is_some() {
+        self.phase = if step.is_some() {
             Phase::Executing
         } else {
             Phase::Planning
@@ -353,7 +343,7 @@ impl State {
             let result = (|| {
                 pacing::after_hide(|| window.is_visible(), &cancel)?;
                 trace.mark("hide");
-                if let Some((frame, action)) = approved {
+                if let Some((frame, action)) = step {
                     frame.execute_checked(&action, &cancel)?;
                     trace.mark("verify_and_dispatch");
                     if local_command(&task).is_some() {
@@ -385,7 +375,7 @@ impl State {
                                 vexel_platform::TARGET_CHANGED | vexel_platform::CONTENT_CHANGED
                             ) =>
                     {
-                        // Discard the old coordinates and approval. Plan once from a fresh frame.
+                        // Discard the stale step and plan once from a fresh frame.
                         s.refreshed = true;
                         return s.turn(None);
                     }
@@ -404,13 +394,7 @@ impl State {
                     return;
                 };
                 if let Some(action) = local_command(&task) {
-                    if let Err(error) = session.propose(action.clone()) {
-                        return s.reset(error);
-                    }
-                    s.frame = Some(frame);
-                    s.phase = Phase::Approval;
-                    s.approve();
-                    return;
+                    return s.turn(Some((frame, action)));
                 }
                 let status = if s.refreshed {
                     "Rechecking screen…"
@@ -434,25 +418,8 @@ impl State {
                         trace.mark("dispatch_result");
                         match next {
                             Err(e) => s.reset(e),
-                            Ok((Action::Done { text }, _)) => s.reset(text),
-                            Ok((action, review)) => {
-                                let Some(session) = &mut s.session else {
-                                    return;
-                                };
-                                if let Err(e) = session.propose(action.clone()) {
-                                    return s.reset(e);
-                                }
-                                s.frame = Some(frame);
-                                s.message = action.label();
-                                s.phase = Phase::Approval;
-                                if !review {
-                                    return s.approve();
-                                }
-                                if let Some(window) = &s.window {
-                                    window.open();
-                                }
-                                s.pill("Review this step in Vexel");
-                            }
+                            Ok(Action::Done { text }) => s.reset(text),
+                            Ok(action) => s.turn(Some((frame, action))),
                         }
                     });
                 });
@@ -479,16 +446,10 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
         }
         changed = true;
     }
-    if s.phase == Phase::Approval && s.session.as_ref().is_some_and(|v| v.pending().is_none()) {
-        s.reset("Approval expired. Start again to check the current screen.");
-        changed = true;
-    }
     if auto && s.phase == Phase::Listening {
         tx.wake_after(Duration::from_millis(100));
     } else if let Some(until) = s.deadline {
         tx.wake_after(until.saturating_duration_since(Instant::now()));
-    } else if s.phase == Phase::Approval {
-        tx.wake_after(Duration::from_millis(250));
     }
     changed
 }
@@ -503,15 +464,6 @@ fn main() {
                 s.fixture = true;
                 s.hands_free = true;
                 s.phase = Phase::Listening;
-            }),
-            ("approval", |s| {
-                s.fixture = true;
-                s.phase = Phase::Approval;
-                s.task = TextEdit::new("Find the budget in my project notes");
-                s.message = Action::Type {
-                    text: "budget".into(),
-                }
-                .label();
             }),
         ],
         ..AppSpec::new("Vexel", (540., 360.), State::new, view::view)
@@ -581,7 +533,6 @@ mod tests {
             Phase::Listening,
             Phase::Transcribing,
             Phase::Planning,
-            Phase::Approval,
             Phase::Executing,
         ] {
             let mut s = State::new();
@@ -598,14 +549,14 @@ mod tests {
     }
 
     #[test]
-    fn stop_cancels_the_old_worker_and_discards_approval() {
+    fn stop_cancels_the_old_worker_and_discards_session() {
         let mut s = State::new();
         s.task = TextEdit::new("Scroll down");
         let old = s.cancel.clone();
         let mut session = Session::new(s.task.text.to_string());
-        session.propose(Action::Scroll { lines: 3 }).unwrap();
+        session.begin_step(&Action::Scroll { lines: 3 }).unwrap();
         s.session = Some(session);
-        s.phase = Phase::Approval;
+        s.phase = Phase::Executing;
         s.stop();
         assert!(old.load(Ordering::Acquire));
         assert!(s.session.is_none());
