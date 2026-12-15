@@ -239,6 +239,62 @@ test("plan rejects malformed, extra, oversized, and non-JPEG input before OpenAI
   assert.equal(calls, 0);
 });
 
+test("plan requires canonical base64 padding and pad bits", async () => {
+  let calls = 0;
+  await serve(plan({ fetch: async () => { calls++; return completion({ action: "done", text: "" }); } }), async (url) => {
+    // All three padding lengths, including marker-only JPEGs allowed by the existing contract.
+    for (const bytes of [[255, 216, 255, 217], [255, 216, 0, 255, 217], [255, 216, 0, 0, 255, 217]]) {
+      const image = Buffer.from(bytes).toString("base64");
+      const response = await fetch(url, { method: "POST", headers, body: JSON.stringify({ ...input, image }) });
+      assert.equal(response.status, 200, image);
+    }
+    for (const image of [
+      "/9j/2R==", "/9jA/9l=", "/9j/2Q", "/9j/2Q===", "/9j/2Q=A",
+      "/9j=2Q==", "/9j/2Q==AAAA", "/9j_2Q==", "/9j/2Q==\n", "/9j/", "====",
+    ]) {
+      const response = await fetch(url, { method: "POST", headers, body: JSON.stringify({ ...input, image }) });
+      assert.equal(response.status, 400, image);
+    }
+  });
+  assert.equal(calls, 3);
+});
+
+test("plan preserves escaped user data when inserting a validated image", async () => {
+  const task = 'Inspect "url":null and \\ settings 😀';
+  const history = ['"url":null', 'line one\nline two', 'data:image/jpeg;base64,'];
+  let calls = 0;
+  await serve(plan({
+    fetch: async (_url, init) => {
+      calls++;
+      const body = JSON.parse(init?.body as string);
+      assert.deepEqual(JSON.parse(body.messages[1].content[0].text), { task, history });
+      assert.equal(body.messages[1].content[1].image_url.url, `data:image/jpeg;base64,${input.image}`);
+      return completion({ action: "done", text: "Finished" });
+    },
+  }), async (url) => {
+    const response = await fetch(url, { method: "POST", headers, body: JSON.stringify({ ...input, task, history }) });
+    assert.equal(response.status, 200);
+  });
+  assert.equal(calls, 1);
+});
+
+test("plan timing metrics contain only fixed stage names and numeric durations", async () => {
+  await serve(plan(), async (url) => {
+    const response = await fetch(url, { method: "POST", headers, body: JSON.stringify(input) });
+    assert.equal(response.status, 200);
+    const timing = response.headers.get("server-timing") ?? "";
+    const stages = timing.split(", ");
+    assert.equal(stages.length, 7);
+    for (const name of ["read", "parse", "validate", "serialize", "upstream", "output", "total"]) {
+      assert.ok(stages.some((stage) => new RegExp(`^${name};dur=\\d+\\.\\d{2}$`).test(stage)), timing);
+    }
+    assert.doesNotMatch(timing, /test-token|test-key|settings|image|history/i);
+    const denied = await fetch(url, { method: "POST", headers: { ...headers, Authorization: "wrong" }, body: JSON.stringify(input) });
+    assert.equal(denied.status, 401);
+    assert.match(denied.headers.get("server-timing") ?? "", /^total;dur=\d+\.\d{2}$/);
+  });
+});
+
 test("chunked uploads cannot bypass the body limit", async () => {
   await serve(plan(), async (url) => {
     const status = await new Promise<number | undefined>((resolve, reject) => {

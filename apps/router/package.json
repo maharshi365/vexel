@@ -9,6 +9,7 @@
   "scripts": {
     "dev": "tsx src/local.ts",
     "test": "tsx --test test/*.test.ts",
+    "bench": "tsx bench/plan.ts",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {

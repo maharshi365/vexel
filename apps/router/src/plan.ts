@@ -1,4 +1,4 @@
-import { endpoint, HttpError, openAI, record, type Dependencies } from "./http.js";
+import { endpoint, HttpError, openAI, record, type Dependencies, type Timings } from "./http.js";
 
 export type Action =
   | { action: "click"; x: number; y: number }
@@ -67,42 +67,54 @@ export function validAction(value: unknown): value is Action {
   }
 }
 
-function parseRequest(body: Buffer): { task: string; image: string; history: string[] } {
+const base64Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+function validJpeg(image: string): boolean {
+  if (image.length % 4 !== 0 || /[^A-Za-z0-9+/=]/.test(image)) return false;
+  const padding = image.endsWith("==") ? 2 : image.endsWith("=") ? 1 : 0;
+  const dataLength = image.length - padding;
+  const firstPadding = image.indexOf("=");
+  if (firstPadding !== -1 && firstPadding !== dataLength) return false;
+  // Unused pad bits must be zero, just as in a decode/encode round trip.
+  if (padding && (base64Alphabet.indexOf(image[dataLength - 1]!) & ((1 << (padding * 2)) - 1)) !== 0) {
+    return false;
+  }
+  if (image.length / 4 * 3 - padding < 4) return false;
+  // Decode only the boundary groups; never allocate a full decoded screenshot.
+  const head = Buffer.from(image.slice(0, 4), "base64");
+  const tail = Buffer.from(image.slice(-8), "base64");
+  return head[0] === 0xff && head[1] === 0xd8 &&
+    tail[tail.length - 2] === 0xff && tail[tail.length - 1] === 0xd9;
+}
+
+function parseRequest(body: Buffer, timings: Timings): { task: string; image: string; history: string[] } {
   let value: unknown;
   try {
-    value = JSON.parse(body.toString("utf8"));
+    value = timings.measure("parse", () => JSON.parse(body.toString("utf8")));
   } catch {
     throw new HttpError(400, "Invalid JSON");
   }
-  if (
-    !record(value) || Object.keys(value).length !== 3 ||
-    typeof value.task !== "string" || !value.task.trim() || value.task.length > 4_000 ||
-    typeof value.image !== "string" || value.image.length === 0 ||
-    !Array.isArray(value.history) || value.history.length > 50 ||
-    !value.history.every((item) => typeof item === "string" && item.length <= 2_000)
-  ) {
-    throw new HttpError(400, "Invalid plan request");
-  }
-  // A flat character check avoids a repeated-group regex stack on large screenshots.
-  // The round trip below checks padding and canonical base64 encoding.
-  if (value.image.length % 4 !== 0 || /[^A-Za-z0-9+/=]/.test(value.image)) {
-    throw new HttpError(400, "Image must be raw base64 JPEG");
-  }
-  const jpeg = Buffer.from(value.image, "base64");
-  if (
-    jpeg.length < 4 || jpeg[0] !== 0xff || jpeg[1] !== 0xd8 ||
-    jpeg[jpeg.length - 2] !== 0xff || jpeg[jpeg.length - 1] !== 0xd9 ||
-    jpeg.toString("base64") !== value.image
-  ) {
-    throw new HttpError(400, "Image must be raw base64 JPEG");
-  }
-  return { task: value.task, image: value.image, history: value.history };
+  return timings.measure("validate", () => {
+    if (
+      !record(value) || Object.keys(value).length !== 3 ||
+      typeof value.task !== "string" || !value.task.trim() || value.task.length > 4_000 ||
+      typeof value.image !== "string" || value.image.length === 0 ||
+      !Array.isArray(value.history) || value.history.length > 50 ||
+      !value.history.every((item) => typeof item === "string" && item.length <= 2_000)
+    ) {
+      throw new HttpError(400, "Invalid plan request");
+    }
+    if (!validJpeg(value.image)) {
+      throw new HttpError(400, "Image must be raw base64 JPEG");
+    }
+    return { task: value.task, image: value.image, history: value.history };
+  });
 }
 
 export function createPlanHandler(dependencies: Partial<Dependencies> = {}) {
-  return endpoint(["application/json"], async (body, deps) => {
-    const input = parseRequest(body);
-    const result = await openAI("chat/completions", JSON.stringify({
+  return endpoint(["application/json"], async (body, deps, timings) => {
+    const input = parseRequest(body, timings);
+    const request = timings.measure("serialize", () => JSON.stringify({
       model: deps.env.OPENAI_VISION_MODEL || "gpt-4o-mini",
       max_completion_tokens: 1_024,
       messages: [
@@ -119,7 +131,7 @@ export function createPlanHandler(dependencies: Partial<Dependencies> = {}) {
           role: "user",
           content: [
             { type: "text", text: JSON.stringify({ task: input.task, history: input.history }) },
-            { type: "image_url", image_url: { url: `data:image/jpeg;base64,${input.image}`, detail: "high" } },
+            { type: "image_url", image_url: { url: null, detail: "high" } },
           ],
         },
       ],
@@ -131,22 +143,36 @@ export function createPlanHandler(dependencies: Partial<Dependencies> = {}) {
           schema: object({ next_action: actionSchema }),
         },
       },
-    }), deps);
-    const choices = record(result) ? result.choices : undefined;
-    const first = Array.isArray(choices) ? choices[0] : undefined;
-    const message = record(first) && first.finish_reason === "stop" ? first.message : undefined;
-    if (!record(message) || message.refusal || typeof message.content !== "string") {
-      throw new HttpError(502, "Invalid OpenAI action");
-    }
-    let output: unknown;
+    }).replace(
+      // The validated base64 alphabet needs no JSON escaping. This structural
+      // marker cannot occur in task/history strings (their quotes are escaped).
+      '"url":null',
+      `"url":"data:image/jpeg;base64,${input.image}"`,
+    ));
+    const upstreamStart = performance.now();
+    let result: unknown;
     try {
-      output = JSON.parse(message.content);
-    } catch {
-      throw new HttpError(502, "Invalid OpenAI action");
+      result = await openAI("chat/completions", request, deps);
+    } finally {
+      timings.end("upstream", upstreamStart);
     }
-    if (!record(output) || Object.keys(output).length !== 1 || !validAction(output.next_action)) {
-      throw new HttpError(502, "Invalid OpenAI action");
-    }
-    return output.next_action;
+    return timings.measure("output", () => {
+      const choices = record(result) ? result.choices : undefined;
+      const first = Array.isArray(choices) ? choices[0] : undefined;
+      const message = record(first) && first.finish_reason === "stop" ? first.message : undefined;
+      if (!record(message) || message.refusal || typeof message.content !== "string") {
+        throw new HttpError(502, "Invalid OpenAI action");
+      }
+      let output: unknown;
+      try {
+        output = JSON.parse(message.content);
+      } catch {
+        throw new HttpError(502, "Invalid OpenAI action");
+      }
+      if (!record(output) || Object.keys(output).length !== 1 || !validAction(output.next_action)) {
+        throw new HttpError(502, "Invalid OpenAI action");
+      }
+      return output.next_action;
+    });
   }, dependencies);
 }

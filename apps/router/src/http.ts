@@ -16,12 +16,44 @@ export interface Dependencies {
 
 export type Handler = (req: IncomingMessage, res: ServerResponse) => Promise<void>;
 
+type Stage = "read" | "parse" | "validate" | "serialize" | "upstream" | "output" | "total";
+
+export class Timings {
+  private values: string[] = [];
+
+  end(stage: Stage, start: number): void {
+    this.values.push(`${stage};dur=${(performance.now() - start).toFixed(2)}`);
+  }
+
+  measure<T>(stage: Stage, run: () => T): T {
+    const start = performance.now();
+    try {
+      return run();
+    } finally {
+      this.end(stage, start);
+    }
+  }
+
+  header(): string {
+    return this.values.join(", ");
+  }
+}
+
 export function endpoint(
   contentTypes: string[],
-  run: (body: Buffer, dependencies: Dependencies) => Promise<unknown>,
+  run: (body: Buffer, dependencies: Dependencies, timings: Timings) => Promise<unknown>,
   overrides: Partial<Dependencies> = {},
 ): Handler {
   return async (req, res) => {
+    const start = performance.now();
+    const timings = new Timings();
+    const finish = (result: unknown) => {
+      const body = JSON.stringify(result);
+      timings.end("total", start);
+      // Fixed names and durations only: never include tokens, tasks, images or model output.
+      res.setHeader("Server-Timing", timings.header());
+      res.end(body);
+    };
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("Content-Type", "application/json; charset=utf-8");
     try {
@@ -48,6 +80,7 @@ export function endpoint(
         throw new HttpError(413, "Request body is too large");
       }
       const chunks: Buffer[] = [];
+      const readStart = performance.now();
       let size = 0;
       for await (const chunk of req) {
         const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
@@ -55,14 +88,16 @@ export function endpoint(
         if (size > MAX_BODY_BYTES) throw new HttpError(413, "Request body is too large");
         chunks.push(buffer);
       }
-      const result = await run(Buffer.concat(chunks), dependencies);
+      const body = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, size);
+      timings.end("read", readStart);
+      const result = await run(body, dependencies, timings);
       res.statusCode = 200;
-      res.end(JSON.stringify(result));
+      finish(result);
     } catch (error) {
       res.statusCode = error instanceof HttpError ? error.status : 502;
-      res.end(JSON.stringify({
+      finish({
         error: error instanceof HttpError ? error.message : "Upstream request failed",
-      }));
+      });
     }
   };
 }
