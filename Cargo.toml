@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["apps/desktop"]
+members = ["apps/desktop", "crates/*"]
 
 [patch.crates-io]
 wgpu = { git = "https://github.com/anomalyco/rune", rev = "a59c8ee19489e6656f843546fc77c2be5ef994a9" }
