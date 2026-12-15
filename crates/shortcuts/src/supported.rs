@@ -1,8 +1,10 @@
 use std::{
-    cell::Cell,
     marker::PhantomData,
     rc::Rc,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
 };
 
 use global_hotkey::{
@@ -13,6 +15,8 @@ use global_hotkey::{
 use crate::Event;
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+type Listener = Box<dyn FnMut(GlobalHotKeyEvent) + Send>;
+static LISTENER: Mutex<Option<Listener>> = Mutex::new(None);
 
 struct ActiveInstance;
 
@@ -26,14 +30,13 @@ pub struct Shortcuts {
     manager: GlobalHotKeyManager,
     talk: HotKey,
     stop: HotKey,
-    state: Cell<State>,
     // Registration, polling, and destruction must stay on the UI event-loop thread.
     _main_thread: PhantomData<Rc<()>>,
     _active: ActiveInstance,
 }
 
 impl Shortcuts {
-    pub fn new() -> Result<Self, String> {
+    pub fn new(notify: impl Fn(Event) + Send + 'static) -> Result<Self, String> {
         check_platform()?;
         ACTIVE
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -45,8 +48,13 @@ impl Shortcuts {
         let talk = HotKey::new(mods, Code::Space);
         let stop = HotKey::new(mods, Code::KeyK);
 
-        // The upstream receiver is process-wide and may hold events from an old instance.
-        while GlobalHotKeyEvent::receiver().try_recv().is_ok() {}
+        // The library installs its process-wide callback only once. Keep the
+        // current registration separate so dropping/recreating it works.
+        GlobalHotKeyEvent::set_event_handler(Some(|event| {
+            if let Some(listener) = LISTENER.lock().unwrap().as_mut() {
+                listener(event);
+            }
+        }));
 
         manager.register(talk).map_err(|err| {
             format!("Cannot register push-to-talk (Ctrl+Shift+Space). Check shortcut conflicts and system permissions: {err}")
@@ -58,31 +66,25 @@ impl Shortcuts {
             ));
         }
 
+        let mut state = State::default();
+        *LISTENER.lock().unwrap() = Some(Box::new(move |event| {
+            if let Some(event) = state.apply(event, talk.id(), stop.id()) {
+                notify(event);
+            }
+        }));
         Ok(Self {
             manager,
             talk,
             stop,
-            state: Cell::new(State::default()),
             _main_thread: PhantomData,
             _active: active,
         })
-    }
-
-    pub fn poll(&self) -> Option<Event> {
-        while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
-            let mut state = self.state.get();
-            let result = state.apply(event, self.talk.id(), self.stop.id());
-            self.state.set(state);
-            if result.is_some() {
-                return result;
-            }
-        }
-        None
     }
 }
 
 impl Drop for Shortcuts {
     fn drop(&mut self) {
+        *LISTENER.lock().unwrap() = None;
         let _ = self.manager.unregister(self.stop);
         let _ = self.manager.unregister(self.talk);
     }

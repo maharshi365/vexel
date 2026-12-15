@@ -15,11 +15,7 @@ pub struct Shortcuts;
 
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 impl Shortcuts {
-    pub fn new() -> Result<Self, String> {
+    pub fn new(_: impl Fn(Event) + Send + 'static) -> Result<Self, String> {
         Err("Global shortcuts require Windows, macOS, or Linux X11.".into())
-    }
-
-    pub fn poll(&self) -> Option<Event> {
-        None
     }
 }

@@ -164,7 +164,8 @@ impl State {
                 return;
             }
             let result = voice.transcribe(wav, &cancel);
-            window.update(move |s, _| {
+            window.update(move |s, tx| {
+                tx.request_poll();
                 if cancel.load(Ordering::Acquire) {
                     return;
                 }
@@ -255,7 +256,8 @@ impl State {
                 }
                 capture()
             })();
-            window.update(move |s, _| {
+            window.update(move |s, tx| {
+                tx.request_poll();
                 if cancel.load(Ordering::Acquire) {
                     return;
                 }
@@ -294,7 +296,8 @@ impl State {
                     }
                     let next = Client::from_env()
                         .and_then(|client| client.plan(&task, &frame.jpeg, &history));
-                    window.update(move |s, _| {
+                    window.update(move |s, tx| {
+                        tx.request_poll();
                         if cancel.load(Ordering::Acquire) {
                             return;
                         }
@@ -336,16 +339,7 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
     if s.preview {
         return false;
     }
-    tx.wake_after(Duration::from_millis(40));
     let mut changed = false;
-    while let Some(event) = s.keys.as_ref().and_then(Shortcuts::poll) {
-        match event {
-            Event::Stop => s.stop(),
-            Event::TalkStart => s.listen(),
-            Event::TalkEnd => s.finish(),
-        }
-        changed = true;
-    }
     if s.deadline.is_some_and(|until| Instant::now() >= until) {
         s.deadline = None;
         if s.phase == Phase::Listening {
@@ -358,6 +352,11 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
     if s.phase == Phase::Approval && s.session.as_ref().is_some_and(|v| v.pending().is_none()) {
         s.reset("Approval expired. Start again to check the current screen.");
         changed = true;
+    }
+    if let Some(until) = s.deadline {
+        tx.wake_after(until.saturating_duration_since(Instant::now()));
+    } else if s.phase == Phase::Approval {
+        tx.wake_after(Duration::from_millis(250));
     }
     changed
 }
@@ -427,8 +426,17 @@ fn main() {
     app.handle().update(move |s, _| {
         s.hud = Some(hud);
         s.marker = Some(marker);
-        s.window = Some(window);
-        match Shortcuts::new() {
+        s.window = Some(window.clone());
+        match Shortcuts::new(move |event| {
+            window.update(move |s, tx| {
+                tx.request_poll();
+                match event {
+                    Event::Stop => s.stop(),
+                    Event::TalkStart => s.listen(),
+                    Event::TalkEnd => s.finish(),
+                }
+            });
+        }) {
             Ok(keys) => s.keys = Some(keys),
             Err(e) => s.message = e,
         }
