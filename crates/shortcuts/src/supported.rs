@@ -56,7 +56,7 @@ impl Shortcuts {
         }));
 
         manager.register(talk).map_err(|err| {
-            format!("Cannot register push-to-talk (Ctrl+Alt+Space). Check shortcut conflicts and system permissions: {err}")
+            format!("Cannot register hands-free toggle (Ctrl+Alt+Space). Check shortcut conflicts and system permissions: {err}")
         })?;
         if let Err(err) = manager.register(stop) {
             let _ = manager.unregister(talk);
@@ -103,11 +103,7 @@ impl State {
                 return None;
             }
             self.talking = pressed;
-            Some(if pressed {
-                Event::TalkStart
-            } else {
-                Event::TalkEnd
-            })
+            pressed.then_some(Event::ToggleListening)
         } else if event.id == stop {
             let first_press = pressed && !self.stopping;
             self.stopping = pressed;
@@ -177,31 +173,27 @@ mod tests {
     }
 
     #[test]
-    fn talk_emits_one_start_and_end_per_hold() {
+    fn only_a_new_press_toggles_listening() {
         let mut state = State::default();
         assert_eq!(state.apply(input(1, HotKeyState::Released), 1, 2), None);
         assert_eq!(
             state.apply(input(1, HotKeyState::Pressed), 1, 2),
-            Some(Event::TalkStart)
+            Some(Event::ToggleListening)
         );
         assert_eq!(state.apply(input(1, HotKeyState::Pressed), 1, 2), None);
-        assert_eq!(
-            state.apply(input(1, HotKeyState::Released), 1, 2),
-            Some(Event::TalkEnd)
-        );
         assert_eq!(state.apply(input(1, HotKeyState::Released), 1, 2), None);
         assert_eq!(
             state.apply(input(1, HotKeyState::Pressed), 1, 2),
-            Some(Event::TalkStart)
+            Some(Event::ToggleListening)
         );
     }
 
     #[test]
-    fn stop_is_edge_triggered_and_does_not_lose_talk_release() {
+    fn stop_is_edge_triggered_and_release_cannot_restart_listening() {
         let mut state = State::default();
         assert_eq!(
             state.apply(input(1, HotKeyState::Pressed), 1, 2),
-            Some(Event::TalkStart)
+            Some(Event::ToggleListening)
         );
         assert_eq!(
             state.apply(input(2, HotKeyState::Pressed), 1, 2),
@@ -209,10 +201,7 @@ mod tests {
         );
         assert_eq!(state.apply(input(2, HotKeyState::Pressed), 1, 2), None);
         assert_eq!(state.apply(input(2, HotKeyState::Released), 1, 2), None);
-        assert_eq!(
-            state.apply(input(1, HotKeyState::Released), 1, 2),
-            Some(Event::TalkEnd)
-        );
+        assert_eq!(state.apply(input(1, HotKeyState::Released), 1, 2), None);
         assert_eq!(
             state.apply(input(2, HotKeyState::Pressed), 1, 2),
             Some(Event::Stop)
@@ -225,12 +214,9 @@ mod tests {
         assert_eq!(state.apply(input(3, HotKeyState::Pressed), 1, 2), None);
         assert_eq!(
             state.apply(input(1, HotKeyState::Pressed), 1, 2),
-            Some(Event::TalkStart)
+            Some(Event::ToggleListening)
         );
         assert_eq!(state.apply(input(3, HotKeyState::Released), 1, 2), None);
-        assert_eq!(
-            state.apply(input(1, HotKeyState::Released), 1, 2),
-            Some(Event::TalkEnd)
-        );
+        assert_eq!(state.apply(input(1, HotKeyState::Released), 1, 2), None);
     }
 }

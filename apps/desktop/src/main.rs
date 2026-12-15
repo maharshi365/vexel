@@ -57,7 +57,7 @@ struct State {
     session: Option<Session>,
     frame: Option<Frame>,
     recording: Option<Recording>,
-    auto_finish: bool,
+    hands_free: bool,
     voice: voice::Voice,
     deadline: Option<Instant>,
     cancel: Arc<AtomicBool>,
@@ -79,7 +79,7 @@ impl State {
             session: None,
             frame: None,
             recording: None,
-            auto_finish: false,
+            hands_free: false,
             voice: voice::Voice::discover(),
             deadline: None,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -119,6 +119,15 @@ impl State {
         self.phase = Phase::Idle;
         self.message = message.into();
         self.hide_overlays();
+        if self.hands_free {
+            match self.arm_microphone() {
+                Ok(()) => return,
+                Err(error) => {
+                    self.hands_free = false;
+                    self.message = error;
+                }
+            }
+        }
         if let Some(window) = &self.window {
             window.show();
         }
@@ -126,7 +135,70 @@ impl State {
         self.deadline = Some(Instant::now() + Duration::from_secs(5));
     }
     fn stop(&mut self) {
+        self.hands_free = false;
         self.reset("Stopped. No further steps will run.");
+    }
+
+    fn toggle_listening(&mut self) {
+        if self.hands_free || self.phase != Phase::Idle {
+            self.stop();
+        } else if !self.fixture {
+            self.hands_free = true;
+            self.reset("");
+        }
+    }
+
+    fn arm_microphone(&mut self) -> Result<(), String> {
+        self.voice.check()?;
+        let window = self.window.clone().ok_or("Vexel window unavailable.")?;
+        let recording = Recording::start_continuous()?;
+        let events = recording.speech_events();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel = cancel.clone();
+        self.recording = Some(recording);
+        self.phase = Phase::Listening;
+        if self.message.is_empty() {
+            self.pill("Hands-free · Listening…");
+        } else {
+            self.pill(&format!("Listening · {}", self.message));
+        }
+        // Rune may suspend frame polling while the main window is hidden.
+        // Only wake the UI at speech boundaries, never for silent audio.
+        thread::spawn(move || {
+            let mut speaking = false;
+            while !cancel.load(Ordering::Acquire) {
+                let (started, ended) = events();
+                if (started && !speaking) || ended {
+                    speaking = started;
+                    let token = cancel.clone();
+                    window.update(move |s, tx| {
+                        if token.load(Ordering::Acquire)
+                            || !Arc::ptr_eq(&s.cancel, &token)
+                            || s.phase != Phase::Listening
+                        {
+                            return;
+                        }
+                        tx.request_poll();
+                        if started && s.display.is_none() {
+                            let display = match s.target_screen() {
+                                Ok(d) => d,
+                                Err(e) => return s.reset(e),
+                            };
+                            s.pill(&format!("{} · Hearing you…", display.label()));
+                            s.display = Some(display);
+                        }
+                        if ended {
+                            s.finish();
+                        }
+                    });
+                    if ended {
+                        break;
+                    }
+                }
+                thread::sleep(Duration::from_millis(60));
+            }
+        });
+        Ok(())
     }
 
     fn next_screen(&mut self) {
@@ -143,14 +215,8 @@ impl State {
         self.selected.clone().map_or_else(Display::at_pointer, Ok)
     }
 
-    fn listen(&mut self, auto_finish: bool) {
-        if self.fixture {
-            return;
-        }
-        if matches!(self.phase, Phase::Planning | Phase::Approval) {
-            self.reset("Previous task cancelled.");
-        }
-        if self.phase != Phase::Idle {
+    fn listen(&mut self) {
+        if self.fixture || self.phase != Phase::Idle {
             return;
         }
         if let Err(e) = self.voice.check() {
@@ -167,7 +233,6 @@ impl State {
                 self.task = TextEdit::new("");
                 self.cancel = Arc::new(AtomicBool::new(false));
                 self.recording = Some(recording);
-                self.auto_finish = auto_finish;
                 self.phase = Phase::Listening;
                 self.deadline = Some(Instant::now() + Duration::from_secs(35));
                 self.pill(&format!("{} · Listening…", display.label()));
@@ -188,7 +253,10 @@ impl State {
         self.pill("Transcribing…");
         let wav = match recording.finish() {
             Ok(wav) => wav,
-            Err(e) => return self.reset(e),
+            Err(e) => {
+                self.hands_free = false;
+                return self.reset(e);
+            }
         };
         let cancel = self.cancel.clone();
         let voice = self.voice.clone();
@@ -398,7 +466,7 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
         return false;
     }
     let mut changed = false;
-    let auto = s.phase == Phase::Listening && s.auto_finish;
+    let auto = s.phase == Phase::Listening && !s.hands_free;
     if auto && s.recording.as_ref().is_some_and(Recording::speech_ended) {
         s.finish();
         changed = true;
@@ -431,6 +499,11 @@ fn main() {
         poll: Some(poll),
         scenes: &[
             ("ready", |s: &mut State| s.fixture = true),
+            ("listening", |s| {
+                s.fixture = true;
+                s.hands_free = true;
+                s.phase = Phase::Listening;
+            }),
             ("approval", |s| {
                 s.fixture = true;
                 s.phase = Phase::Approval;
@@ -473,8 +546,7 @@ fn main() {
                 tx.request_poll();
                 match event {
                     Event::Stop => s.stop(),
-                    Event::TalkStart => s.listen(false),
-                    Event::TalkEnd => s.finish(),
+                    Event::ToggleListening => s.toggle_listening(),
                 }
             });
         }) {
@@ -501,6 +573,28 @@ mod tests {
         );
         assert!(local_command("Don't press enter").is_none());
         assert!(local_command("Scroll down and press enter").is_none());
+    }
+
+    #[test]
+    fn second_tap_disarms_the_mic_and_cancels_late_commands() {
+        for phase in [
+            Phase::Listening,
+            Phase::Transcribing,
+            Phase::Planning,
+            Phase::Approval,
+            Phase::Executing,
+        ] {
+            let mut s = State::new();
+            s.hands_free = true;
+            s.phase = phase;
+            let worker = s.cancel.clone();
+            s.toggle_listening();
+            assert!(worker.load(Ordering::Acquire));
+            assert!(!s.hands_free);
+            assert!(s.phase == Phase::Idle);
+            s.run_transcript("Press Enter");
+            assert!(s.task.text.is_empty());
+        }
     }
 
     #[test]

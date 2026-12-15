@@ -1,8 +1,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
     Stop,
-    TalkStart,
-    TalkEnd,
+    ToggleListening,
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]

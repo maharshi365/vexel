@@ -42,7 +42,7 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
     if s.keys.is_some() || s.fixture {
         header = header
             .child(label(
-                if idle { "Hold to talk" } else { "Stop" },
+                if idle { "Hands-free" } else { "Stop" },
                 12.,
                 450.,
                 MUTED,
@@ -55,7 +55,7 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
                     .radius(7.)
                     .border(1., Color::srgb(BORDER))
                     .child(label(
-                        if idle {
+                        if idle || s.hands_free {
                             "Ctrl + Alt + Space"
                         } else {
                             "Ctrl + Shift + K"
@@ -101,13 +101,13 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
                 State::next_screen,
             ))
             .child(el().grow(1.))
-            .child(button("voice", "Talk", false, |s| s.listen(true)))
+            .child(button("voice", "Talk once", false, State::listen))
             .child(button("start", "Run", true, State::start));
     } else {
         controls = controls
             .child(button("stop", "Stop", false, State::stop))
             .child(el().grow(1.));
-        if s.phase == Phase::Listening {
+        if s.phase == Phase::Listening && !s.hands_free {
             controls = controls.child(button("finish", "Run", true, State::finish));
         }
     }
@@ -122,17 +122,18 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
     let (heading, detail) = match s.phase {
         Phase::Idle if s.message.is_empty() => (
             "Ready",
-            "Click Screen to switch displays, or use the one under your pointer.",
+            "Tap Ctrl + Alt + Space to listen for commands. Tap again to stop.",
         ),
         Phase::Idle => ("Activity", s.message.as_str()),
-        Phase::Listening => (
-            "Listening",
-            if s.auto_finish {
-                "Pause after speaking to run, or press Run."
+        Phase::Listening if s.hands_free => (
+            "Hands-free is on",
+            if s.message.is_empty() {
+                "Each phrase runs after a pause. No wake word needed."
             } else {
-                "Release the shortcut to run."
+                s.message.as_str()
             },
         ),
+        Phase::Listening => ("Listening", "Pause after speaking to run, or press Run."),
         Phase::Transcribing => ("Transcribing", "Starting your command…"),
         Phase::Planning => ("Reviewing screen", "Waiting for the next step."),
         Phase::Approval => ("Approve this action?", s.message.as_str()),
