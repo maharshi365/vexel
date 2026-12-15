@@ -156,7 +156,7 @@ where
 }
 
 fn encode_wav(samples: &[i16], sample_rate: u32) -> Result<Vec<u8>, String> {
-    let mut output = Cursor::new(Vec::new());
+    let mut output = Cursor::new(Vec::with_capacity(68 + samples.len() * 2));
     let spec = hound::WavSpec {
         channels: 1,
         sample_rate,
@@ -165,9 +165,13 @@ fn encode_wav(samples: &[i16], sample_rate: u32) -> Result<Vec<u8>, String> {
     };
     let mut writer = hound::WavWriter::new(&mut output, spec)
         .map_err(|error| format!("Cannot create WAV recording: {error}"))?;
-    for &sample in samples {
-        writer
-            .write_sample(sample)
+    {
+        let mut block = writer.get_i16_writer(samples.len() as u32);
+        for &sample in samples {
+            block.write_sample(sample);
+        }
+        block
+            .flush()
             .map_err(|error| format!("Cannot encode WAV recording: {error}"))?;
     }
     writer
@@ -341,8 +345,32 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "synthetic audio encoding measurement; never opens a microphone"]
+    fn wav_encoding_latency() {
+        let samples = vec![123_i16; 48_000 * 10];
+        let mut times = Vec::new();
+        for iteration in 0..101 {
+            let start = std::time::Instant::now();
+            let wav = encode_wav(&samples, 48_000).unwrap();
+            let elapsed = start.elapsed();
+            assert!(wav.len() >= samples.len() * 2);
+            if iteration > 0 {
+                times.push(elapsed);
+            }
+        }
+        times.sort();
+        eprintln!(
+            "WAV encoding: seconds=10 runs={} median={:?} min={:?} max={:?}",
+            times.len(),
+            times[times.len() / 2],
+            times[0],
+            times[times.len() - 1]
+        );
+    }
+
+    #[test]
     fn wav_contains_mono_pcm_at_capture_rate() {
-        let samples = [-123_i16, 0, 456];
+        let samples = [i16::MIN, -123_i16, 0, 456, i16::MAX];
         let wav = encode_wav(&samples, 48_000).unwrap();
         let mut reader = hound::WavReader::new(Cursor::new(wav)).unwrap();
         assert_eq!(reader.spec().channels, 1);
