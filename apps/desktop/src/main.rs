@@ -31,6 +31,7 @@ enum Phase {
 struct State {
     window: Option<AppHandle<Self>>,
     hud: Option<OverlayHandle<String>>,
+    marker: Option<OverlayHandle<(f64, f64)>>,
     keys: Option<Shortcuts>,
     preview: bool,
     task: TextEdit,
@@ -51,6 +52,7 @@ impl State {
         Self {
             window: None,
             hud: None,
+            marker: None,
             keys: None,
             preview: false,
             task: TextEdit::new(""),
@@ -78,6 +80,15 @@ impl State {
         }
     }
 
+    fn hide_overlays(&self) {
+        if let Some(hud) = &self.hud {
+            hud.hide();
+        }
+        if let Some(marker) = &self.marker {
+            marker.hide();
+        }
+    }
+
     fn reset(&mut self, message: impl Into<String>) {
         self.cancel.store(true, Ordering::Release);
         if let Some(mut session) = self.session.take() {
@@ -88,9 +99,7 @@ impl State {
         self.deadline = None;
         self.phase = Phase::Idle;
         self.message = message.into();
-        if let Some(hud) = &self.hud {
-            hud.hide();
-        }
+        self.hide_overlays();
         if let Some(window) = &self.window {
             window.show();
         }
@@ -109,6 +118,7 @@ impl State {
         match Recording::start() {
             Err(e) => self.reset(e),
             Ok(recording) => {
+                self.hide_overlays();
                 self.cancel = Arc::new(AtomicBool::new(false));
                 self.recording = Some(recording);
                 self.phase = Phase::Listening;
@@ -193,9 +203,7 @@ impl State {
         } else {
             Phase::Planning
         };
-        if let Some(hud) = &self.hud {
-            hud.hide();
-        }
+        self.hide_overlays();
         window.hide();
         thread::spawn(move || {
             // Let the compositor restore the target before observing or checking it.
@@ -256,11 +264,19 @@ impl State {
                                     return s.reset(e);
                                 }
                                 if s.dry {
-                                    return s.reset(format!("Preview: {}", action.label()));
+                                    s.reset(format!("Preview: {}", action.label()));
+                                    s.deadline = Some(Instant::now() + Duration::from_secs(5));
+                                } else {
+                                    s.frame = Some(frame);
+                                    s.message = action.label();
+                                    s.phase = Phase::Approval;
                                 }
-                                s.frame = Some(frame);
-                                s.message = action.label();
-                                s.phase = Phase::Approval;
+                                if let Action::Click { x, y } = action
+                                    && let Some(marker) = &s.marker
+                                {
+                                    marker.update(move |pos, _| *pos = (x, y));
+                                    marker.show();
+                                }
                             }
                         }
                     });
@@ -288,8 +304,8 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
         s.deadline = None;
         if s.phase == Phase::Listening {
             s.finish();
-        } else if let Some(hud) = &s.hud {
-            hud.hide();
+        } else {
+            s.hide_overlays();
         }
         changed = true;
     }
@@ -343,9 +359,20 @@ fn main() {
         String::new(),
     );
     hud.hide();
+    let marker = app.overlay(
+        OverlaySpec::new("Click target", (40., 40.), pill::target).options(rune::OverlayOptions {
+            display: rune::DisplayTarget::Primary,
+            placement: Some(rune::OverlayPlacement::FullScreen),
+            input: rune::OverlayInput::None,
+            ..Default::default()
+        }),
+        (0., 0.),
+    );
+    marker.hide();
     let window = app.handle();
     app.handle().update(move |s, _| {
         s.hud = Some(hud);
+        s.marker = Some(marker);
         s.window = Some(window);
         match Shortcuts::new() {
             Ok(keys) => s.keys = Some(keys),
