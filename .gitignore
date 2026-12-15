@@ -1,7 +1,3 @@
 /target/
 /screenshots/
-node_modules/
 .env*
-!.env.example
-.vercel/
-dist/

@@ -3787,7 +3787,6 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "vexel"
 version = "0.1.0"
 dependencies = [
- "image",
  "rune",
  "tempfile",
  "vexel-agent",
@@ -3812,9 +3811,7 @@ dependencies = [
  "cpal",
  "hound",
  "reqwest",
- "serde",
  "serde_json",
- "url",
  "vexel-agent",
 ]
 

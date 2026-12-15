@@ -138,11 +138,7 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
         Phase::Idle => ("Activity", s.message.as_str()),
         Phase::Listening => (
             "Listening",
-            if matches!(s.voice, super::voice::Voice::Hex(_)) {
-                "Finish dictation to transcribe locally with Hex."
-            } else {
-                "Finish dictation to send your audio for transcription."
-            },
+            "Finish dictation to transcribe locally with Hex.",
         ),
         Phase::Transcribing => (
             "Transcribing",
@@ -176,19 +172,11 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
                     super::voice::Voice::Missing => {
                         "Voice: Hex unavailable. Tasks share text and the primary display."
                     }
-                    super::voice::Voice::Router => {
-                        "Tasks share the primary display. Dictation shares audio."
-                    }
                 },
                 12.,
                 450.,
                 MUTED,
             ))
-            .child(label(
-                format!("Router: {}  /  OpenAI", s.router),
-                12.,
-                450.,
-                MUTED,
-            )),
+            .child(label("Vercel AI Gateway", 12., 450., MUTED)),
     )
 }

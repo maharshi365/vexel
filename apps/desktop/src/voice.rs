@@ -10,15 +10,11 @@ use std::{
 #[derive(Clone)]
 pub enum Voice {
     Hex(PathBuf),
-    Router,
     Missing,
 }
 
 impl Voice {
     pub fn discover() -> Self {
-        if env::var("VEXEL_VOICE").as_deref() == Ok("router") {
-            return Self::Router;
-        }
         if let Some(path) = env::var_os("VEXEL_HEX") {
             let path = PathBuf::from(path);
             return if path.is_absolute() && path.is_file() {
@@ -51,15 +47,13 @@ impl Voice {
 
     pub fn check(&self) -> Result<(), String> {
         match self {
-            Self::Router => vexel_client::Client::from_env().map(drop),
             Self::Hex(_) => Ok(()),
-            Self::Missing => Err("Install the Hex CLI or set VEXEL_HEX to its full path. For cloud dictation set VEXEL_VOICE=router.".into()),
+            Self::Missing => Err("Install the Hex CLI or set VEXEL_HEX to its full path.".into()),
         }
     }
 
     pub fn transcribe(&self, wav: Vec<u8>, cancel: &AtomicBool) -> Result<String, String> {
         let path = match self {
-            Self::Router => return vexel_client::Client::from_env()?.transcribe(wav),
             Self::Missing => return Err("Hex CLI unavailable.".into()),
             Self::Hex(path) => path,
         };
@@ -83,8 +77,7 @@ impl Voice {
         let mut child = command
             .arg("transcribe")
             .arg(&recording)
-            .env_remove("VEXEL_TOKEN")
-            .env_remove("OPENAI_API_KEY")
+            .env_remove("AI_GATEWAY_API_KEY")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
