@@ -9,3 +9,25 @@ naga = { git = "https://github.com/anomalyco/rune", rev = "a59c8ee19489e6656f843
 
 [profile.dev]
 debug = 0
+
+# Keep per-pixel and per-byte hot paths fast in interactive development.
+[profile.dev.package.vexel-platform]
+opt-level = 3
+
+[profile.dev.package.fast_image_resize]
+opt-level = 3
+
+[profile.dev.package.jpeg-encoder]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.xcap]
+opt-level = 3
+
+[profile.dev.package.base64]
+opt-level = 3
+
+[profile.dev.package.vexel-client]
+opt-level = 2
