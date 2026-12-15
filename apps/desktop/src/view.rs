@@ -136,7 +136,11 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
         Phase::Idle => ("Activity", s.message.as_str()),
         Phase::Listening => (
             "Listening",
-            "Finish dictation to send your audio for transcription.",
+            if matches!(s.voice, super::voice::Voice::Hex(_)) {
+                "Finish dictation to transcribe locally with Hex."
+            } else {
+                "Finish dictation to send your audio for transcription."
+            },
         ),
         Phase::Transcribing => (
             "Transcribing",
@@ -163,7 +167,17 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
             .w_full()
             .child(el().w_full().h(1.).fill(Color::srgb(BORDER)))
             .child(label(
-                "Tasks share the primary display. Dictation shares audio.",
+                match s.voice {
+                    super::voice::Voice::Hex(_) => {
+                        "Voice: Hex locally. Starting a task shares text and the primary display."
+                    }
+                    super::voice::Voice::Missing => {
+                        "Voice: Hex unavailable. Tasks share text and the primary display."
+                    }
+                    super::voice::Voice::Router => {
+                        "Tasks share the primary display. Dictation shares audio."
+                    }
+                },
                 12.,
                 450.,
                 MUTED,

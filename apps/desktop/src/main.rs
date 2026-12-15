@@ -2,6 +2,7 @@
 
 mod pill;
 mod view;
+mod voice;
 
 use rune::{App, AppHandle, AppSpec, OverlayHandle, OverlaySpec, TextEdit, Tx};
 use std::{
@@ -40,6 +41,7 @@ struct State {
     session: Option<Session>,
     frame: Option<Frame>,
     recording: Option<Recording>,
+    voice: voice::Voice,
     deadline: Option<Instant>,
     cancel: Arc<AtomicBool>,
 }
@@ -59,6 +61,7 @@ impl State {
             session: None,
             frame: None,
             recording: None,
+            voice: voice::Voice::discover(),
             deadline: None,
             cancel: Arc::new(AtomicBool::new(false)),
         }
@@ -100,7 +103,7 @@ impl State {
         if self.phase != Phase::Idle || self.preview {
             return;
         }
-        if let Err(e) = Client::from_env() {
+        if let Err(e) = self.voice.check() {
             return self.reset(e);
         }
         match Recording::start() {
@@ -126,11 +129,12 @@ impl State {
             Err(e) => return self.reset(e),
         };
         let cancel = self.cancel.clone();
+        let voice = self.voice.clone();
         thread::spawn(move || {
             if cancel.load(Ordering::Acquire) {
                 return;
             }
-            let result = Client::from_env().and_then(|c| c.transcribe(wav));
+            let result = voice.transcribe(wav, &cancel);
             window.update(move |s, _| {
                 if cancel.load(Ordering::Acquire) {
                     return;

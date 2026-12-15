@@ -5,6 +5,7 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
+tempfile = "3"
 vexel-agent = { path = "../../crates/agent" }
 vexel-client = { path = "../../crates/client" }
 vexel-platform = { path = "../../crates/platform" }
