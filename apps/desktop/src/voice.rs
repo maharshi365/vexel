@@ -163,10 +163,10 @@ fn wait_for_process(_child: &Child, interval: Duration) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn synthetic_wav() -> Vec<u8> {
+    pub(crate) fn synthetic_wav() -> Vec<u8> {
         if let Some(path) = env::var_os("VEXEL_TEST_WAV") {
             return std::fs::read(path).unwrap();
         }
@@ -179,6 +179,7 @@ mod tests {
                 .unwrap()
                 .into_temp_path();
             let status = Command::new("powershell.exe")
+                .env_remove("AI_GATEWAY_API_KEY")
                 .creation_flags(0x08000000)
                 .args([
                     "-NoProfile",

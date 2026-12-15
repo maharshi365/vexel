@@ -11,3 +11,6 @@ vexel-client = { path = "../../crates/client" }
 vexel-platform = { path = "../../crates/platform" }
 vexel-shortcuts = { path = "../../crates/shortcuts" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "a59c8ee19489e6656f843546fc77c2be5ef994a9" }
+
+[dev-dependencies]
+jpeg-encoder = "0.7"

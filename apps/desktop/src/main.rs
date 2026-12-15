@@ -4,6 +4,8 @@ mod pacing;
 mod pill;
 mod view;
 mod voice;
+#[cfg(test)]
+mod workflow;
 
 use rune::{App, AppHandle, AppSpec, OverlayHandle, OverlaySpec, TextEdit, Tx};
 use std::{
