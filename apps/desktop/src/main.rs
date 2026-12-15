@@ -28,9 +28,21 @@ enum Phase {
     Executing,
 }
 
+fn local_command(task: &str) -> Option<Action> {
+    let task = task.trim().trim_end_matches(['.', '!']).trim_end();
+    match task.to_ascii_lowercase().as_str() {
+        "scroll down" => Some(Action::Scroll { lines: 3 }),
+        "scroll up" => Some(Action::Scroll { lines: -3 }),
+        "press enter" | "press escape" | "press tab" | "press backspace" => Some(Action::Press {
+            key: task[6..].to_ascii_lowercase(),
+        }),
+        _ => None,
+    }
+}
+
 struct State {
     window: Option<AppHandle<Self>>,
-    hud: Option<OverlayHandle<String>>,
+    hud: Option<OverlayHandle<pill::Pill>>,
     marker: Option<OverlayHandle<(f64, f64)>>,
     keys: Option<Shortcuts>,
     preview: bool,
@@ -75,7 +87,11 @@ impl State {
             if short.len() < message.len() {
                 short.push('…');
             }
-            hud.update(move |s, _| *s = short);
+            let active = self.phase != Phase::Idle;
+            hud.update(move |s, _| {
+                s.message = short;
+                s.active = active;
+            });
             hud.show();
         }
     }
@@ -109,6 +125,9 @@ impl State {
     }
 
     fn listen(&mut self) {
+        if matches!(self.phase, Phase::Planning | Phase::Approval) && !self.preview {
+            self.revise();
+        }
         if self.phase != Phase::Idle || self.preview {
             return;
         }
@@ -153,13 +172,22 @@ impl State {
                     Err(e) => s.reset(e),
                     Ok(text) => {
                         s.reset("Review the transcript before starting.");
-                        s.task = TextEdit::new(&text);
+                        let previous = s.task.text.trim();
+                        s.task = if previous.is_empty() {
+                            TextEdit::new(&text)
+                        } else {
+                            TextEdit::new(&format!("{previous} {text}"))
+                        };
                         s.pill(&text);
                         s.deadline = Some(Instant::now() + Duration::from_secs(5));
                     }
                 }
             });
         });
+    }
+
+    fn revise(&mut self) {
+        self.reset("Previous step cancelled. Edit your task or dictate a correction.");
     }
 
     fn start(&mut self) {
@@ -172,7 +200,11 @@ impl State {
         if !self.dry && self.keys.is_none() {
             return self.reset("Control requires a working stop shortcut.");
         }
-        if let Err(e) = Client::from_env() {
+        if let Some(action) = local_command(&self.task.text) {
+            if self.dry {
+                return self.reset(format!("Local preview: {}", action.label()));
+            }
+        } else if let Err(e) = Client::from_env() {
             return self.reset(e);
         }
         self.cancel = Arc::new(AtomicBool::new(false));
@@ -236,6 +268,9 @@ impl State {
                 };
                 if let Some(action) = performed {
                     session.record_success(&action);
+                    if local_command(&task).is_some() {
+                        return s.reset(format!("Local action sent: {}", action.label()));
+                    }
                 }
                 let history = session.history().to_vec();
                 s.phase = Phase::Planning;
@@ -243,6 +278,16 @@ impl State {
                     return;
                 };
                 window.show();
+                if let Some(action) = local_command(&task) {
+                    if let Err(error) = session.propose(action.clone()) {
+                        return s.reset(error);
+                    }
+                    s.frame = Some(frame);
+                    s.message = format!("Local: {}", action.label());
+                    s.phase = Phase::Approval;
+                    return;
+                }
+                s.pill(&task);
                 thread::spawn(move || {
                     if cancel.load(Ordering::Acquire) {
                         return;
@@ -270,6 +315,7 @@ impl State {
                                     s.frame = Some(frame);
                                     s.message = action.label();
                                     s.phase = Phase::Approval;
+                                    s.pill("Waiting for approval");
                                 }
                                 if let Action::Click { x, y } = action
                                     && let Some(marker) = &s.marker
@@ -321,7 +367,11 @@ fn main() {
         return rune::run(AppSpec::new(
             "Transcription",
             pill::SIZE,
-            || "Find the budget in my project notes".to_owned(),
+            || pill::Pill {
+                message: "Find the budget in my project notes".to_owned(),
+                active: true,
+                window: None,
+            },
             pill::view,
         ));
     }
@@ -352,11 +402,16 @@ fn main() {
         return rune::run(spec);
     }
     let mut app = App::new(spec);
+    let window = app.handle();
     let hud = app.overlay(
         OverlaySpec::new("Transcript", pill::SIZE, pill::view)
-            .edge(rune::ScreenEdge::Bottom)
-            .margin(48.),
-        String::new(),
+            .edge(rune::ScreenEdge::Top)
+            .interactive(true)
+            .margin(36.),
+        pill::Pill {
+            window: Some(window.clone()),
+            ..Default::default()
+        },
     );
     hud.hide();
     let marker = app.overlay(
@@ -369,7 +424,6 @@ fn main() {
         (0., 0.),
     );
     marker.hide();
-    let window = app.handle();
     app.handle().update(move |s, _| {
         s.hud = Some(hud);
         s.marker = Some(marker);
@@ -380,4 +434,39 @@ fn main() {
         }
     });
     app.run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_commands_require_the_whole_request() {
+        assert_eq!(
+            local_command("Scroll down."),
+            Some(Action::Scroll { lines: 3 })
+        );
+        assert_eq!(
+            local_command("Press Tab!"),
+            Some(Action::Press { key: "tab".into() })
+        );
+        assert!(local_command("Don't press enter").is_none());
+        assert!(local_command("Scroll down and press enter").is_none());
+    }
+
+    #[test]
+    fn edit_cancels_the_old_worker_and_discards_approval() {
+        let mut s = State::new();
+        s.task = TextEdit::new("Scroll down");
+        let old = s.cancel.clone();
+        let mut session = Session::new(s.task.text.to_string(), false);
+        session.propose(Action::Scroll { lines: 3 }).unwrap();
+        s.session = Some(session);
+        s.phase = Phase::Approval;
+        s.revise();
+        assert!(old.load(Ordering::Acquire));
+        assert!(s.session.is_none());
+        assert_eq!(s.task.text, "Scroll down");
+        assert!(s.phase == Phase::Idle);
+    }
 }

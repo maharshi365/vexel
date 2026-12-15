@@ -110,6 +110,8 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
             .child(el().grow(1.));
         if s.phase == Phase::Listening {
             controls = controls.child(button("finish", "Transcribe", true, State::finish));
+        } else if matches!(s.phase, Phase::Planning | Phase::Approval) {
+            controls = controls.child(button("revise", "Revise task", false, State::revise));
         }
     }
     let mut content = col()
@@ -169,7 +171,7 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
             .child(label(
                 match s.voice {
                     super::voice::Voice::Hex(_) => {
-                        "Voice: Hex locally. Starting a task shares text and the primary display."
+                        "Voice: Hex locally. AI tasks share text and the primary display."
                     }
                     super::voice::Voice::Missing => {
                         "Voice: Hex unavailable. Tasks share text and the primary display."

@@ -30,8 +30,15 @@ pub fn wave() -> El {
     r
 }
 
-pub fn view(message: &String, _: &mut Cx<String>) -> El {
-    row()
+#[derive(Default)]
+pub struct Pill {
+    pub window: Option<rune::AppHandle<super::State>>,
+    pub message: String,
+    pub active: bool,
+}
+
+pub fn view(pill: &Pill, _: &mut Cx<Pill>) -> El {
+    let panel = row()
         .w_full()
         .h_full()
         .center_y()
@@ -42,9 +49,33 @@ pub fn view(message: &String, _: &mut Cx<String>) -> El {
         .border(1., Color::srgb(0x374340))
         .child(wave())
         .child(
-            text(message)
+            text(&pill.message)
                 .font(type_::BODY)
                 .grow(1.)
                 .color(Color::srgb(0xf3faf7)),
-        )
+        );
+    if !pill.active {
+        return panel;
+    }
+    panel.child(
+        row()
+            .key("stop")
+            .role("button")
+            .label("Stop")
+            .focusable(true)
+            .center()
+            .gap(7.)
+            .px(11.)
+            .h(30.)
+            .radius(15.)
+            .fill(Color::srgb(0x303937))
+            .hover(Color::srgb(0x495451))
+            .child(el().size(9., 9.).radius(2.).fill(Color::srgb(0xff9c91)))
+            .child(text("Stop").font(type_::TITLE).color(Color::WHITE))
+            .on_press(|p: &mut Pill| {
+                if let Some(window) = &p.window {
+                    window.update(|s, _| s.stop());
+                }
+            }),
+    )
 }
