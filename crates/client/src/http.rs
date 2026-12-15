@@ -68,7 +68,7 @@ impl Client {
 
     fn repeat_required(&self, task: &str, history: &[String]) -> Result<bool, String> {
         let answer = self.post("decisions", json!({
-                "model":"openai/gpt-6-luna-decisions",
+                "model":"typesafe-ai/jev",
                 "input":json!({"task":task,"completed_steps":history}).to_string(),
                 "questions":[{
                     "type":"predicate","name":"repeat",
