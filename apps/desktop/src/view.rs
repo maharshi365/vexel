@@ -14,11 +14,11 @@ fn label(value: impl Into<String>, size: f32, weight: f32, color: u32) -> El {
         .color(Color::srgb(color))
 }
 
-fn button(key: &'static str, title: &'static str, primary: bool, action: fn(&mut State)) -> El {
+fn button(key: &'static str, title: &str, primary: bool, action: fn(&mut State)) -> El {
     row()
         .key(key)
         .role("button")
-        .label(title)
+        .label(title.to_owned())
         .focusable(true)
         .center()
         .h(36.)
@@ -89,7 +89,17 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
     });
     let mut controls = row().w_full().center_y().gap(9.);
     if idle {
+        let target = s
+            .selected
+            .as_ref()
+            .map_or_else(|| "Under pointer".to_string(), |d| d.label());
         controls = controls
+            .child(button(
+                "screen",
+                &format!("Screen: {target}"),
+                false,
+                State::next_screen,
+            ))
             .child(el().grow(1.))
             .child(button("voice", "Talk", false, |s| s.listen(true)))
             .child(button("start", "Run", true, State::start));
@@ -112,7 +122,7 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
     let (heading, detail) = match s.phase {
         Phase::Idle if s.message.is_empty() => (
             "Ready",
-            "Point at a screen, hold to speak, then release to run.",
+            "Click Screen to switch displays, or use the one under your pointer.",
         ),
         Phase::Idle => ("Activity", s.message.as_str()),
         Phase::Listening => (

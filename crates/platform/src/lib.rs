@@ -42,6 +42,22 @@ pub struct Display {
 }
 
 impl Display {
+    pub fn next(selected: Option<&Self>) -> Result<Option<Self>, String> {
+        let _dpi = DpiContext::enter()?;
+        ensure_supported_session()?;
+        let mut screens = Monitor::all()
+            .map_err(native_error)?
+            .iter()
+            .map(Self::read)
+            .collect::<Result<Vec<_>, _>>()?;
+        screens.sort_by_key(|d| (d.x, d.y));
+        let mut screens = screens.into_iter();
+        if let Some(current) = selected {
+            screens.find(|d| d == current);
+        }
+        Ok(screens.next())
+    }
+
     pub fn at_pointer() -> Result<Self, String> {
         let _dpi = DpiContext::enter()?;
         ensure_supported_session()?;
@@ -300,24 +316,27 @@ impl Frame {
     }
 }
 
-// Compare the target and surrounding context at native resolution. Unrelated
-// animations elsewhere on the display must not invalidate a stationary button.
+pub const TARGET_CHANGED: &str = "Click target changed; try again.";
+
 fn check_target(before: &RgbImage, after: &RgbImage, x: f64, y: f64) -> Result<(), String> {
-    use image::GenericImageView;
     let (w, h) = before.dimensions();
     if (w, h) != after.dimensions() || w == 0 || h == 0 {
         return Err("Display dimensions changed; capture again".into());
     }
     let x = map_axis(x, 0, w)? as u32;
     let y = map_axis(y, 0, h)? as u32;
-    let left = x.saturating_sub(128);
-    let top = y.saturating_sub(96);
-    let region = |img: &RgbImage| {
-        img.view(left, top, (x + 129).min(w) - left, (y + 97).min(h) - top)
-            .to_image()
-    };
-    if region(before) != region(after) {
-        return Err("Click target changed; try again.".into());
+    // Require an exact hit area. Allow a blinking caret in the surrounding
+    // context, but reject a changed label or a shifted control.
+    let mut changes = 0;
+    for row in y.saturating_sub(32)..=(y + 32).min(h - 1) {
+        for col in x.saturating_sub(80)..=(x + 80).min(w - 1) {
+            if before.get_pixel(col, row) != after.get_pixel(col, row) {
+                changes += 1;
+                if (col.abs_diff(x) <= 12 && row.abs_diff(y) <= 12) || changes > 48 {
+                    return Err(TARGET_CHANGED.into());
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -776,6 +795,22 @@ mod tests {
                 thread: 1,
             },
         }
+    }
+
+    #[test]
+    fn nearby_blink_does_not_block_click_but_replaced_button_does() {
+        let before = RgbImage::new(640, 400);
+        let mut after = before.clone();
+        for y in 190..210 {
+            after.put_pixel(380, y, image::Rgb([255; 3]));
+        }
+        assert!(check_target(&before, &after, 0.5, 0.5).is_ok());
+        for y in 190..210 {
+            for x in 340..370 {
+                after.put_pixel(x, y, image::Rgb([255; 3]));
+            }
+        }
+        assert!(check_target(&before, &after, 0.5, 0.5).is_err());
     }
 
     #[test]

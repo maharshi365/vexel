@@ -47,6 +47,8 @@ struct State {
     window: Option<AppHandle<Self>>,
     hud: Option<OverlayHandle<pill::Pill>>,
     display: Option<Display>,
+    selected: Option<Display>,
+    refreshed: bool,
     keys: Option<Shortcuts>,
     fixture: bool,
     task: TextEdit,
@@ -67,6 +69,8 @@ impl State {
             window: None,
             hud: None,
             display: None,
+            selected: None,
+            refreshed: false,
             keys: None,
             fixture: false,
             task: TextEdit::new(""),
@@ -125,6 +129,20 @@ impl State {
         self.reset("Stopped. No further steps will run.");
     }
 
+    fn next_screen(&mut self) {
+        match Display::next(self.selected.as_ref()) {
+            Ok(screen) => {
+                self.selected = screen;
+                self.message.clear();
+            }
+            Err(e) => self.reset(e),
+        }
+    }
+
+    fn target_screen(&self) -> Result<Display, String> {
+        self.selected.clone().map_or_else(Display::at_pointer, Ok)
+    }
+
     fn listen(&mut self, auto_finish: bool) {
         if self.fixture {
             return;
@@ -138,7 +156,7 @@ impl State {
         if let Err(e) = self.voice.check() {
             return self.reset(e);
         }
-        let display = match Display::at_pointer() {
+        let display = match self.target_screen() {
             Ok(d) => d,
             Err(e) => return self.reset(e),
         };
@@ -222,12 +240,13 @@ impl State {
             return self.reset(e);
         }
         if self.display.is_none() {
-            self.display = match Display::at_pointer() {
+            self.display = match self.target_screen() {
                 Ok(d) => Some(d),
                 Err(e) => return self.reset(e),
             };
         }
         self.cancel = Arc::new(AtomicBool::new(false));
+        self.refreshed = false;
         self.session = Some(Session::new(self.task.text.trim().to_string()));
         self.turn(None);
     }
@@ -291,12 +310,18 @@ impl State {
                 let frame = match result {
                     Ok(Some(frame)) => frame,
                     Ok(None) => return s.reset("Local action sent."),
+                    Err(e) if e == vexel_platform::TARGET_CHANGED && !s.refreshed => {
+                        // Discard the old coordinates and approval. Plan once from a fresh frame.
+                        s.refreshed = true;
+                        return s.turn(None);
+                    }
                     Err(e) => return s.reset(e),
                 };
                 let Some(session) = &mut s.session else {
                     return;
                 };
                 if let Some(action) = performed {
+                    s.refreshed = false;
                     session.record_success(&action);
                 }
                 let history = session.history().to_vec();
