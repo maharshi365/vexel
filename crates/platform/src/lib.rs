@@ -226,7 +226,12 @@ impl Frame {
             let current = capture_rgb(&monitor)?;
             check_capture_geometry(&self.display, current.dimensions())?;
             if let Action::Click { x, y } = *action {
-                check_target(&self.original, &current, x, y)?;
+                check_target(&self.original, &current, x, y, || {
+                    self.before_input(&prepared, cancelled)?;
+                    std::thread::sleep(Duration::from_millis(85));
+                    self.before_input(&prepared, cancelled)?;
+                    capture_rgb(&monitor)
+                })?;
             } else {
                 self.check_content(&current)?;
             }
@@ -374,25 +379,73 @@ impl Frame {
 pub const TARGET_CHANGED: &str = "Click target changed; try again.";
 pub const CONTENT_CHANGED: &str = "Screen still changing. Wait for it to settle and try again.";
 
-fn check_target(before: &RgbImage, after: &RgbImage, x: f64, y: f64) -> Result<(), String> {
+fn check_target(
+    before: &RgbImage,
+    after: &RgbImage,
+    x: f64,
+    y: f64,
+    resample: impl FnOnce() -> Result<RgbImage, String>,
+) -> Result<(), String> {
     let (w, h) = before.dimensions();
     if (w, h) != after.dimensions() || w == 0 || h == 0 {
         return Err("Display dimensions changed; capture again".into());
     }
     let x = map_axis(x, 0, w)? as u32;
     let y = map_axis(y, 0, h)? as u32;
-    // Require an exact hit area. Allow a blinking caret in the surrounding
-    // context, but reject a changed label or a shifted control.
-    let mut changes = 0;
+    // Never mask changes at the click itself, even in an animated region.
+    let hit = |col: u32, row: u32| col.abs_diff(x) <= 12 && row.abs_diff(y) <= 12;
+    let mut changes = Vec::new();
     for row in y.saturating_sub(32)..=(y + 32).min(h - 1) {
         for col in x.saturating_sub(80)..=(x + 80).min(w - 1) {
             if before.get_pixel(col, row) != after.get_pixel(col, row) {
-                changes += 1;
-                if (col.abs_diff(x) <= 12 && row.abs_diff(y) <= 12) || changes > 48 {
+                if hit(col, row) || changes.len() >= 48 * 48 {
                     return Err(TARGET_CHANGED.into());
                 }
+                changes.push((col, row));
             }
         }
+    }
+    if changes.len() <= 48 {
+        return Ok(());
+    }
+    // Only sample again on a mismatch. Mask small patches which are still
+    // moving, not a static difference left by a scroll or replaced label.
+    let later = resample()?;
+    if later.dimensions() != (w, h) {
+        return Err("Display dimensions changed; capture again".into());
+    }
+    let mut moving = 0;
+    let (mut left, mut right, mut top, mut bottom) = (w, 0, h, 0);
+    let mut mask = [[false; 161]; 65];
+    for row in y.saturating_sub(32)..=(y + 32).min(h - 1) {
+        for col in x.saturating_sub(80)..=(x + 80).min(w - 1) {
+            if after.get_pixel(col, row) == later.get_pixel(col, row) {
+                continue;
+            }
+            moving += 1;
+            left = left.min(col);
+            right = right.max(col);
+            top = top.min(row);
+            bottom = bottom.max(row);
+            if (col.abs_diff(x) <= 16 && row.abs_diff(y) <= 16)
+                || moving > 48 * 48
+                || right - left >= 56
+                || bottom - top >= 56
+            {
+                return Err(TARGET_CHANGED.into());
+            }
+            let (i, j) = ((row + 32 - y) as usize, (col + 80 - x) as usize);
+            for line in &mut mask[i.saturating_sub(5)..=(i + 5).min(64)] {
+                line[j.saturating_sub(5)..=(j + 5).min(160)].fill(true);
+            }
+        }
+    }
+    let unexplained = changes
+        .iter()
+        .filter(|&&(col, row)| !mask[(row + 32 - y) as usize][(col + 80 - x) as usize])
+        .count();
+    if moving < 8 || unexplained > 48 || unexplained * 4 > changes.len() {
+        return Err(TARGET_CHANGED.into());
     }
     Ok(())
 }
@@ -910,19 +963,53 @@ mod tests {
     }
 
     #[test]
+    fn animated_avatar_beside_a_stable_label_does_not_block_clicks() {
+        let avatar = |offset: u32| {
+            let mut image = RgbImage::new(640, 400);
+            for row in 184..216 {
+                for col in 254 + offset..286 + offset {
+                    image.put_pixel(col, row, image::Rgb([40, 140, 210]));
+                }
+            }
+            image
+        };
+        let before = avatar(0);
+        let now = avatar(3);
+        let later = avatar(5);
+        assert!(check_target(&before, &now, 0.5, 0.5, || Ok(later.clone())).is_ok());
+        assert!(check_target(&before, &now, 0.5, 0.5, || Ok(now.clone())).is_err());
+        let mut replaced = now.clone();
+        let mut still_moving = later.clone();
+        for row in 190..210 {
+            for col in 340..370 {
+                replaced.put_pixel(col, row, image::Rgb([255; 3]));
+                still_moving.put_pixel(col, row, image::Rgb([255; 3]));
+            }
+        }
+        assert!(check_target(&before, &replaced, 0.5, 0.5, || Ok(still_moving)).is_err());
+        let mut moved_target = later;
+        moved_target.put_pixel(320, 200, image::Rgb([255; 3]));
+        assert!(check_target(&before, &now, 0.5, 0.5, || Ok(moved_target)).is_err());
+        assert!(check_target(&before, &now, 0.5, 0.5, || Ok(RgbImage::new(1, 1))).is_err());
+    }
+
+    #[test]
     fn nearby_blink_does_not_block_click_but_replaced_button_does() {
         let before = RgbImage::new(640, 400);
         let mut after = before.clone();
         for y in 190..210 {
             after.put_pixel(380, y, image::Rgb([255; 3]));
         }
-        assert!(check_target(&before, &after, 0.5, 0.5).is_ok());
+        assert!(check_target(&before, &after, 0.5, 0.5, || panic!(
+            "blink should not require another capture"
+        ))
+        .is_ok());
         for y in 190..210 {
             for x in 340..370 {
                 after.put_pixel(x, y, image::Rgb([255; 3]));
             }
         }
-        assert!(check_target(&before, &after, 0.5, 0.5).is_err());
+        assert!(check_target(&before, &after, 0.5, 0.5, || Ok(after.clone())).is_err());
     }
 
     #[test]
@@ -930,10 +1017,11 @@ mod tests {
         let before = RgbImage::new(640, 400);
         let mut after = before.clone();
         after.put_pixel(639, 399, image::Rgb([1, 2, 3]));
-        assert!(check_target(&before, &after, 0.5, 0.5).is_ok());
-        assert!(check_target(&before, &after, 1., 1.).is_err());
+        let no_capture = || panic!("no motion sample expected");
+        assert!(check_target(&before, &after, 0.5, 0.5, no_capture).is_ok());
+        assert!(check_target(&before, &after, 1., 1., no_capture).is_err());
         after.put_pixel(320, 200, image::Rgb([1, 2, 3]));
-        assert!(check_target(&before, &after, 0.5, 0.5).is_err());
+        assert!(check_target(&before, &after, 0.5, 0.5, no_capture).is_err());
     }
 
     #[test]
