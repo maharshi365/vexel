@@ -217,7 +217,7 @@ impl Frame {
         if let Action::Click { x, y } = *action {
             check_target(&self.original, &current, x, y)?;
         } else {
-            self.check_content(current.dimensions(), hash(current.as_raw()))?;
+            self.check_content(&current)?;
         }
         check_display(&self.display, &Display::read(&monitor)?)?;
         #[cfg(windows)]
@@ -307,16 +307,47 @@ impl Frame {
         Ok(())
     }
 
-    fn check_content(&self, size: (u32, u32), content_hash: [u8; 32]) -> Result<(), String> {
-        // Native desktop APIs cannot make this check atomic with later input.
-        if self.image_size != size || self.content_hash != content_hash {
-            return Err("Display content changed since capture; capture again".into());
+    fn check_content(&self, current: &RgbImage) -> Result<(), String> {
+        if current.width() == 0
+            || self.image_size != current.dimensions()
+            || self.original.dimensions() != current.dimensions()
+        {
+            return Err("Display dimensions changed; capture again".into());
+        }
+        // A blinking caret can change one narrow, contiguous vertical strip.
+        // Compare unchanged scanlines in bulk, including on high-DPI screens.
+        let stride = current.width() as usize * 3;
+        let mut caret = None;
+        for (y, (old, new)) in self
+            .original
+            .as_raw()
+            .chunks_exact(stride)
+            .zip(current.as_raw().chunks_exact(stride))
+            .enumerate()
+        {
+            if old == new {
+                continue;
+            }
+            let left = old.iter().zip(new).position(|(a, b)| a != b).unwrap() / 3;
+            let right = old.iter().zip(new).rposition(|(a, b)| a != b).unwrap() / 3;
+            if right - left >= 4 {
+                return Err(CONTENT_CHANGED.into());
+            }
+            let (x1, x2, top, last) = caret.get_or_insert((left, right, y, y));
+            if (*x1, *x2) != (left, right) || y > *last + 1 || y - *top >= 64 {
+                return Err(CONTENT_CHANGED.into());
+            }
+            *last = y;
+        }
+        if caret.is_some_and(|(_, _, top, last)| last - top + 1 < 8) {
+            return Err(CONTENT_CHANGED.into());
         }
         Ok(())
     }
 }
 
 pub const TARGET_CHANGED: &str = "Click target changed; try again.";
+pub const CONTENT_CHANGED: &str = "Screen still changing. Wait for it to settle and try again.";
 
 fn check_target(before: &RgbImage, after: &RgbImage, x: f64, y: f64) -> Result<(), String> {
     let (w, h) = before.dimensions();
@@ -847,6 +878,20 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_guard_accepts_a_blink_but_rejects_changed_text() {
+        let mut frame = frame();
+        frame.original = RgbImage::new(640, 400);
+        frame.image_size = frame.original.dimensions();
+        let mut current = frame.original.clone();
+        for y in 180..202 {
+            current.put_pixel(120, y, image::Rgb([255; 3]));
+        }
+        assert!(frame.check_content(&current).is_ok());
+        current.put_pixel(135, 190, image::Rgb([255; 3]));
+        assert!(frame.check_content(&current).is_err());
+    }
+
+    #[test]
     fn rejects_changed_display_and_content() {
         let frame = frame();
         assert!(check_display(&frame.display, &display()).is_ok());
@@ -862,15 +907,13 @@ mod tests {
             }
             assert!(check_display(&frame.display, &changed).is_err());
         }
+        let mut frame = frame;
+        frame.image_size = frame.original.dimensions();
+        assert!(frame.check_content(&frame.original).is_ok());
         assert!(frame
-            .check_content((3840, 2160), hash(&[10, 20, 30]))
-            .is_ok());
-        assert!(frame
-            .check_content((3840, 2160), hash(&[10, 20, 31]))
+            .check_content(&RgbImage::from_pixel(1, 1, image::Rgb([0, 0, 1])))
             .is_err());
-        assert!(frame
-            .check_content((1920, 1080), frame.content_hash)
-            .is_err());
+        assert!(frame.check_content(&RgbImage::new(2, 1)).is_err());
     }
 
     #[test]

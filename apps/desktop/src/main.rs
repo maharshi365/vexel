@@ -310,7 +310,13 @@ impl State {
                 let frame = match result {
                     Ok(Some(frame)) => frame,
                     Ok(None) => return s.reset("Local action sent."),
-                    Err(e) if e == vexel_platform::TARGET_CHANGED && !s.refreshed => {
+                    Err(e)
+                        if !s.refreshed
+                            && matches!(
+                                e.as_str(),
+                                vexel_platform::TARGET_CHANGED | vexel_platform::CONTENT_CHANGED
+                            ) =>
+                    {
                         // Discard the old coordinates and approval. Plan once from a fresh frame.
                         s.refreshed = true;
                         return s.turn(None);
@@ -338,7 +344,12 @@ impl State {
                     s.approve();
                     return;
                 }
-                s.pill(&format!("{} · {}", display.label(), task));
+                let status = if s.refreshed {
+                    "Rechecking screen…"
+                } else {
+                    &task
+                };
+                s.pill(&format!("{} · {}", display.label(), status));
                 trace.mark("prepare_request");
                 thread::spawn(move || {
                     if cancel.load(Ordering::Acquire) {
