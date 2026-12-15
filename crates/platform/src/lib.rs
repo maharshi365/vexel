@@ -3,7 +3,10 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
-use image::{codecs::jpeg::JpegEncoder, DynamicImage, RgbImage};
+#[cfg(not(target_os = "windows"))]
+use image::codecs::jpeg::JpegEncoder;
+use image::DynamicImage;
+use image::RgbImage;
 use sha2::{Digest, Sha256};
 use vexel_agent::Action;
 use xcap::Monitor;
@@ -103,6 +106,22 @@ pub fn capture() -> Result<Frame, String> {
 }
 
 impl Frame {
+    pub fn changed(&self) -> Result<bool, String> {
+        let _guard = DESKTOP.lock().map_err(|_| "Desktop lock poisoned")?;
+        let _dpi = DpiContext::enter()?;
+        ensure_supported_session()?;
+        let (monitor, display) = primary_display()?;
+        if self.display != display {
+            return Ok(true);
+        }
+        let current = capture_rgb(&monitor)?;
+        check_capture_geometry(&display, current.dimensions())?;
+        if display != primary_display()?.1 {
+            return Ok(true);
+        }
+        Ok(self.image_size != current.dimensions() || self.content_hash != hash(current.as_raw()))
+    }
+
     pub fn execute(&self, action: &Action) -> Result<(), String> {
         self.execute_checked(action, &AtomicBool::new(false))
     }
@@ -315,6 +334,24 @@ fn encode_bounded_jpeg(image: &RgbImage, max_bytes: usize) -> Result<Vec<u8>, St
     let mut current = image;
     loop {
         let mut jpeg = Vec::new();
+        #[cfg(target_os = "windows")]
+        {
+            let width = u16::try_from(current.width())
+                .map_err(|_| "JPEG width exceeds the format limit")?;
+            let height = u16::try_from(current.height())
+                .map_err(|_| "JPEG height exceeds the format limit")?;
+            let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg, 85);
+            encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::F_1_1);
+            encoder
+                .encode(
+                    current.as_raw(),
+                    width,
+                    height,
+                    jpeg_encoder::ColorType::Rgb,
+                )
+                .map_err(|error| format!("JPEG encoding failed: {error}"))?;
+        }
+        #[cfg(not(target_os = "windows"))]
         JpegEncoder::new_with_quality(&mut jpeg, 85)
             .encode_image(current)
             .map_err(|error| format!("JPEG encoding failed: {error}"))?;
@@ -322,10 +359,32 @@ fn encode_bounded_jpeg(image: &RgbImage, max_bytes: usize) -> Result<Vec<u8>, St
             return Ok(jpeg);
         }
         let (width, height) = smaller_dimensions(current.width(), current.height())?;
-        reduced =
-            image::imageops::resize(image, width, height, image::imageops::FilterType::Triangle);
+        reduced = resize_rgb(image, width, height)?;
         current = &reduced;
     }
+}
+
+fn resize_rgb(image: &RgbImage, width: u32, height: u32) -> Result<RgbImage, String> {
+    #[cfg(target_os = "windows")]
+    {
+        use fast_image_resize::{FilterType, ResizeAlg, ResizeOptions, Resizer};
+        let mut resized = RgbImage::new(width, height);
+        Resizer::new()
+            .resize(
+                image,
+                &mut resized,
+                &ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear)),
+            )
+            .map_err(|error| format!("Image resizing failed: {error}"))?;
+        Ok(resized)
+    }
+    #[cfg(not(target_os = "windows"))]
+    Ok(image::imageops::resize(
+        image,
+        width,
+        height,
+        image::imageops::FilterType::Triangle,
+    ))
 }
 
 fn smaller_dimensions(width: u32, height: u32) -> Result<(u32, u32), String> {
@@ -469,6 +528,118 @@ fn ensure_supported_session() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Run with: cargo test -p vexel-platform --release synthetic_image_benchmark -- --ignored --nocapture
+    // No desktop capture or native input is used.
+    #[test]
+    #[ignore]
+    fn synthetic_image_benchmark() {
+        use std::hint::black_box;
+
+        // Keep the old CPU pipeline here so before/after results can be
+        // reproduced in one binary on the same machine.
+        fn baseline_jpeg(image: &RgbImage) -> Vec<u8> {
+            let mut reduced;
+            let mut current = image;
+            loop {
+                let mut jpeg = Vec::new();
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85)
+                    .encode_image(current)
+                    .unwrap();
+                if jpeg.len() <= MAX_JPEG_BYTES {
+                    return jpeg;
+                }
+                let (width, height) =
+                    smaller_dimensions(current.width(), current.height()).unwrap();
+                reduced = image::imageops::resize(
+                    image,
+                    width,
+                    height,
+                    image::imageops::FilterType::Triangle,
+                );
+                current = &reduced;
+            }
+        }
+
+        fn measure<T>(name: &str, mut run: impl FnMut() -> T) {
+            black_box(run());
+            let mut samples = Vec::new();
+            for _ in 0..7 {
+                let start = Instant::now();
+                black_box(run());
+                samples.push(start.elapsed());
+            }
+            samples.sort();
+            println!("{name}: median {:.3} ms", samples[3].as_secs_f64() * 1000.0);
+        }
+
+        for (width, height) in [(1920, 1080), (3840, 2160)] {
+            let mut state = 12345u32;
+            let rgba = image::RgbaImage::from_fn(width, height, |_, _| {
+                let mut pixel = [255; 4];
+                for value in &mut pixel[..3] {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    *value = state as u8;
+                }
+                image::Rgba(pixel)
+            });
+            let rgb = DynamicImage::ImageRgba8(rgba.clone()).into_rgb8();
+            println!("Synthetic {width}x{height}, deterministic noise, 7 samples");
+            measure("baseline capture CPU pipeline", || {
+                let rgb = DynamicImage::ImageRgba8(black_box(rgba.clone())).into_rgb8();
+                let content_hash = hash(rgb.as_raw());
+                let jpeg = baseline_jpeg(&rgb);
+                let jpeg_hash = hash(&jpeg);
+                (content_hash, jpeg, jpeg_hash)
+            });
+            measure("RGBA to RGB (including source clone)", || {
+                DynamicImage::ImageRgba8(black_box(rgba.clone())).into_rgb8()
+            });
+            measure("full-resolution RGB SHA-256", || {
+                hash(black_box(rgb.as_raw()))
+            });
+            measure("bounded JPEG (2 MB)", || {
+                let jpeg = encode_bounded_jpeg(black_box(&rgb), MAX_JPEG_BYTES).unwrap();
+                assert!(jpeg.len() <= MAX_JPEG_BYTES);
+                jpeg
+            });
+            measure("baseline triangle resize (75%)", || {
+                image::imageops::resize(
+                    black_box(&rgb),
+                    width * 3 / 4,
+                    height * 3 / 4,
+                    image::imageops::FilterType::Triangle,
+                )
+            });
+            measure("triangle resize (75%)", || {
+                resize_rgb(black_box(&rgb), width * 3 / 4, height * 3 / 4).unwrap()
+            });
+            measure(
+                "capture CPU pipeline (clone, conversion, hash, JPEG)",
+                || {
+                    let rgb = DynamicImage::ImageRgba8(black_box(rgba.clone())).into_rgb8();
+                    let content_hash = hash(rgb.as_raw());
+                    let jpeg = encode_bounded_jpeg(&rgb, MAX_JPEG_BYTES).unwrap();
+                    let jpeg_hash = hash(&jpeg);
+                    (content_hash, jpeg, jpeg_hash)
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn jpeg_preserves_full_resolution_when_within_budget() {
+        let image = RgbImage::from_pixel(127, 63, image::Rgb([24, 120, 224]));
+        let jpeg = encode_bounded_jpeg(&image, MAX_JPEG_BYTES).unwrap();
+        assert!(jpeg.len() <= MAX_JPEG_BYTES);
+        let decoded = image::load_from_memory(&jpeg).unwrap().into_rgb8();
+        assert_eq!(decoded.dimensions(), image.dimensions());
+        for (actual, expected) in decoded.get_pixel(60, 30).0.into_iter().zip([24, 120, 224]) {
+            assert!(actual.abs_diff(expected) <= 3);
+        }
+    }
 
     fn display() -> Display {
         Display {
