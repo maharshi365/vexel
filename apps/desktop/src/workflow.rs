@@ -74,8 +74,9 @@ fn live_budget_workflow() -> Result<(), String> {
         task.trim_end_matches('.').to_lowercase(),
         "find the budget in my project notes"
     );
-    let mut session = Session::new(task, false);
-    let action = Client::from_env()?.plan(session.task(), &jpeg, session.history())?;
+    let mut session = Session::new(task);
+    let (action, review) = Client::from_env()?.plan(session.task(), &jpeg, session.history())?;
+    assert!(!review, "Navigation should run without a review prompt");
     let planned = start.elapsed();
     session.propose(action)?;
     assert!(ui.state().is_none());

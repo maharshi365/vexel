@@ -39,7 +39,7 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
         .child(pill::wave())
         .child(label("Vexel", 20., 650., WHITE))
         .child(el().grow(1.));
-    if s.keys.is_some() || s.preview {
+    if s.keys.is_some() || s.fixture {
         header = header
             .child(label(
                 if idle { "Hold to talk" } else { "Stop" },
@@ -56,7 +56,7 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
                     .border(1., Color::srgb(BORDER))
                     .child(label(
                         if idle {
-                            "Ctrl + Shift + Space"
+                            "Ctrl + Alt + Space"
                         } else {
                             "Ctrl + Shift + K"
                         },
@@ -90,60 +90,40 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
     let mut controls = row().w_full().center_y().gap(9.);
     if idle {
         controls = controls
-            .child(button(
-                "mode",
-                if s.dry { "Dry run" } else { "Control" },
-                false,
-                |s| s.dry = !s.dry,
-            ))
             .child(el().grow(1.))
-            .child(button("voice", "Dictate", false, State::listen))
-            .child(button(
-                "start",
-                if s.dry { "Preview" } else { "Start" },
-                true,
-                State::start,
-            ));
+            .child(button("voice", "Talk", false, |s| s.listen(true)))
+            .child(button("start", "Run", true, State::start));
     } else {
         controls = controls
             .child(button("stop", "Stop", false, State::stop))
             .child(el().grow(1.));
         if s.phase == Phase::Listening {
-            controls = controls.child(button("finish", "Transcribe", true, State::finish));
-        } else if matches!(s.phase, Phase::Planning | Phase::Approval) {
-            controls = controls.child(button("revise", "Revise task", false, State::revise));
+            controls = controls.child(button("finish", "Run", true, State::finish));
         }
     }
     let mut content = col()
         .w_full()
         .h_full()
-        .padding(26.)
-        .gap(22.)
+        .padding(20.)
+        .gap(14.)
         .fill(Color::srgb(BASE))
         .child(header)
         .child(composer.child(controls));
     let (heading, detail) = match s.phase {
         Phase::Idle if s.message.is_empty() => (
-            if s.dry {
-                "Preview only"
-            } else {
-                "Approve each step"
-            },
-            if s.dry {
-                "See the first suggested action without clicking or typing."
-            } else {
-                "Vexel checks the screen again before each approved action."
-            },
+            "Ready",
+            "Point at a screen, hold to speak, then release to run.",
         ),
         Phase::Idle => ("Activity", s.message.as_str()),
         Phase::Listening => (
             "Listening",
-            "Finish dictation to transcribe locally with Hex.",
+            if s.auto_finish {
+                "Pause after speaking to run, or press Run."
+            } else {
+                "Release the shortcut to run."
+            },
         ),
-        Phase::Transcribing => (
-            "Transcribing",
-            "Your text will appear in the task field for review.",
-        ),
+        Phase::Transcribing => ("Transcribing", "Starting your command…"),
         Phase::Planning => ("Reviewing screen", "Waiting for the next step."),
         Phase::Approval => ("Approve this action?", s.message.as_str()),
         Phase::Executing => ("Applying action", s.message.as_str()),
@@ -167,16 +147,15 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
             .child(label(
                 match s.voice {
                     super::voice::Voice::Hex(_) => {
-                        "Voice: Hex locally. AI tasks share text and the primary display."
+                        "Hex voice · AI tasks share the selected screen via Vercel AI Gateway."
                     }
                     super::voice::Voice::Missing => {
-                        "Voice: Hex unavailable. Tasks share text and the primary display."
+                        "Hex unavailable · AI tasks share the selected screen via Vercel AI Gateway."
                     }
                 },
                 12.,
                 450.,
                 MUTED,
-            ))
-            .child(label("Vercel AI Gateway", 12., 450., MUTED)),
+            )),
     )
 }

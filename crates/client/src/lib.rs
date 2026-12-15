@@ -53,6 +53,12 @@ impl Capture {
 }
 
 impl Recording {
+    pub fn speech_ended(&self) -> bool {
+        self.state.lock().map_or(true, |capture| {
+            capture.error.is_some() || speech_ended(&capture.samples, self.sample_rate)
+        })
+    }
+
     pub fn start() -> Result<Self, String> {
         let device = cpal::default_host()
             .default_input_device()
@@ -118,6 +124,22 @@ impl Recording {
     }
 }
 
+// Count 20 ms windows to ignore isolated clicks and short pauses.
+fn speech_ended(samples: &[i16], rate: u32) -> bool {
+    let mut voiced = 0;
+    let mut quiet = 0;
+    for chunk in samples.chunks_exact((rate as usize / 50).max(1)) {
+        let energy: i64 = chunk.iter().map(|&s| i64::from(s).pow(2)).sum();
+        if energy > 350 * 350 * chunk.len() as i64 {
+            voiced += 1;
+            quiet = 0;
+        } else {
+            quiet += 1;
+        }
+    }
+    voiced >= 8 && quiet >= 50
+}
+
 fn input_stream<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
@@ -175,6 +197,17 @@ fn encode_wav(samples: &[i16], sample_rate: u32) -> Result<Vec<u8>, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn waits_for_speech_then_a_full_pause() {
+        let mut samples = vec![0; 32000];
+        assert!(!super::speech_ended(&samples, 16000));
+        samples.extend([900; 8000]);
+        samples.extend([50; 8000]);
+        assert!(!super::speech_ended(&samples, 16000));
+        samples.extend([900; 3200]);
+        samples.extend([50; 16000]);
+        assert!(super::speech_ended(&samples, 16000));
+    }
     use super::*;
 
     #[test]

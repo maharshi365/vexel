@@ -18,7 +18,7 @@ use std::{
 };
 use vexel_agent::{Action, Session};
 use vexel_client::{Client, Recording};
-use vexel_platform::{Frame, capture, capture_for_input};
+use vexel_platform::{Display, Frame, capture};
 use vexel_shortcuts::{Event, Shortcuts};
 
 #[derive(PartialEq, Eq)]
@@ -46,16 +46,16 @@ fn local_command(task: &str) -> Option<Action> {
 struct State {
     window: Option<AppHandle<Self>>,
     hud: Option<OverlayHandle<pill::Pill>>,
-    marker: Option<OverlayHandle<(f64, f64)>>,
+    display: Option<Display>,
     keys: Option<Shortcuts>,
-    preview: bool,
+    fixture: bool,
     task: TextEdit,
     phase: Phase,
     message: String,
-    dry: bool,
     session: Option<Session>,
     frame: Option<Frame>,
     recording: Option<Recording>,
+    auto_finish: bool,
     voice: voice::Voice,
     deadline: Option<Instant>,
     cancel: Arc<AtomicBool>,
@@ -66,16 +66,16 @@ impl State {
         Self {
             window: None,
             hud: None,
-            marker: None,
+            display: None,
             keys: None,
-            preview: false,
+            fixture: false,
             task: TextEdit::new(""),
             phase: Phase::Idle,
             message: String::new(),
-            dry: true,
             session: None,
             frame: None,
             recording: None,
+            auto_finish: false,
             voice: voice::Voice::discover(),
             deadline: None,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -101,9 +101,6 @@ impl State {
         if let Some(hud) = &self.hud {
             hud.hide();
         }
-        if let Some(marker) = &self.marker {
-            marker.hide();
-        }
     }
 
     fn reset(&mut self, message: impl Into<String>) {
@@ -112,6 +109,7 @@ impl State {
             session.stop();
         }
         self.frame = None;
+        self.display = None;
         self.recording = None;
         self.deadline = None;
         self.phase = Phase::Idle;
@@ -120,30 +118,45 @@ impl State {
         if let Some(window) = &self.window {
             window.show();
         }
+        self.pill(&self.message);
+        self.deadline = Some(Instant::now() + Duration::from_secs(5));
     }
     fn stop(&mut self) {
         self.reset("Stopped. No further steps will run.");
     }
 
-    fn listen(&mut self) {
-        if matches!(self.phase, Phase::Planning | Phase::Approval) && !self.preview {
-            self.revise();
+    fn listen(&mut self, auto_finish: bool) {
+        if self.fixture {
+            return;
         }
-        if self.phase != Phase::Idle || self.preview {
+        if matches!(self.phase, Phase::Planning | Phase::Approval) {
+            self.reset("Previous task cancelled.");
+        }
+        if self.phase != Phase::Idle {
             return;
         }
         if let Err(e) = self.voice.check() {
             return self.reset(e);
         }
+        let display = match Display::at_pointer() {
+            Ok(d) => d,
+            Err(e) => return self.reset(e),
+        };
         match Recording::start() {
             Err(e) => self.reset(e),
             Ok(recording) => {
                 self.hide_overlays();
+                self.task = TextEdit::new("");
                 self.cancel = Arc::new(AtomicBool::new(false));
                 self.recording = Some(recording);
+                self.auto_finish = auto_finish;
                 self.phase = Phase::Listening;
                 self.deadline = Some(Instant::now() + Duration::from_secs(35));
-                self.pill("Listening…");
+                self.pill(&format!("{} · Listening…", display.label()));
+                self.display = Some(display);
+                if let Some(window) = &self.window {
+                    window.update(|_, tx| tx.request_poll());
+                }
             }
         }
     }
@@ -176,49 +189,50 @@ impl State {
                 match result {
                     Err(e) => s.reset(e),
                     Ok(text) => {
-                        s.reset("Review the transcript before starting.");
-                        let previous = s.task.text.trim();
-                        s.task = if previous.is_empty() {
-                            TextEdit::new(&text)
-                        } else {
-                            TextEdit::new(&format!("{previous} {text}"))
-                        };
-                        s.pill(&text);
-                        trace.mark("transcript_ui");
-                        s.deadline = Some(Instant::now() + Duration::from_secs(5));
+                        s.run_transcript(&text);
+                        trace.mark("voice_command");
                     }
                 }
             });
         });
     }
 
-    fn revise(&mut self) {
-        self.reset("Previous step cancelled. Edit your task or dictate a correction.");
+    fn run_transcript(&mut self, text: &str) {
+        if self.phase != Phase::Transcribing {
+            return;
+        }
+        self.task = TextEdit::new(text.trim());
+        self.phase = Phase::Idle;
+        self.start();
     }
 
     fn start(&mut self) {
-        if self.phase != Phase::Idle || self.preview {
+        if self.phase != Phase::Idle || self.fixture {
             return;
         }
         if self.task.text.trim().is_empty() {
-            return self.reset("Enter a task or use Dictate.");
+            return self.reset("Speak or type a command.");
         }
-        if !self.dry && self.keys.is_none() {
+        if self.keys.is_none() {
             return self.reset("Control requires a working stop shortcut.");
         }
-        if let Some(action) = local_command(&self.task.text) {
-            if self.dry {
-                return self.reset(format!("Local preview: {}", action.label()));
-            }
-        } else if let Err(e) = Client::from_env() {
+        if local_command(&self.task.text).is_none()
+            && let Err(e) = Client::from_env()
+        {
             return self.reset(e);
         }
+        if self.display.is_none() {
+            self.display = match Display::at_pointer() {
+                Ok(d) => Some(d),
+                Err(e) => return self.reset(e),
+            };
+        }
         self.cancel = Arc::new(AtomicBool::new(false));
-        self.session = Some(Session::new(self.task.text.trim().to_string(), self.dry));
+        self.session = Some(Session::new(self.task.text.trim().to_string()));
         self.turn(None);
     }
     fn approve(&mut self) {
-        if self.phase != Phase::Approval || self.dry {
+        if self.phase != Phase::Approval || self.fixture {
             return;
         }
         let (Some(session), Some(frame)) = (&mut self.session, self.frame.take()) else {
@@ -234,6 +248,9 @@ impl State {
             return;
         };
         let task = session.task().to_owned();
+        let Some(display) = self.display.clone() else {
+            return self.reset("No display selected.");
+        };
         let cancel = self.cancel.clone();
         self.deadline = None;
         self.phase = if approved.is_some() {
@@ -262,11 +279,7 @@ impl State {
                 if cancel.load(Ordering::Acquire) {
                     return Err("Stopped".to_owned());
                 }
-                let frame = if local_command(&task).is_some() {
-                    capture_for_input()?
-                } else {
-                    capture()?
-                };
+                let frame = capture(&display, local_command(&task).is_none())?;
                 trace.mark("observe");
                 Ok(Some(frame))
             })();
@@ -291,17 +304,16 @@ impl State {
                 let Some(window) = s.window.clone() else {
                     return;
                 };
-                window.show();
                 if let Some(action) = local_command(&task) {
                     if let Err(error) = session.propose(action.clone()) {
                         return s.reset(error);
                     }
                     s.frame = Some(frame);
-                    s.message = format!("Local: {}", action.label());
                     s.phase = Phase::Approval;
+                    s.approve();
                     return;
                 }
-                s.pill(&task);
+                s.pill(&format!("{} · {}", display.label(), task));
                 trace.mark("prepare_request");
                 thread::spawn(move || {
                     if cancel.load(Ordering::Acquire) {
@@ -318,29 +330,24 @@ impl State {
                         trace.mark("dispatch_result");
                         match next {
                             Err(e) => s.reset(e),
-                            Ok(Action::Done { text }) => s.reset(text),
-                            Ok(action) => {
+                            Ok((Action::Done { text }, _)) => s.reset(text),
+                            Ok((action, review)) => {
                                 let Some(session) = &mut s.session else {
                                     return;
                                 };
                                 if let Err(e) = session.propose(action.clone()) {
                                     return s.reset(e);
                                 }
-                                if s.dry {
-                                    s.reset(format!("Preview: {}", action.label()));
-                                    s.deadline = Some(Instant::now() + Duration::from_secs(5));
-                                } else {
-                                    s.frame = Some(frame);
-                                    s.message = action.label();
-                                    s.phase = Phase::Approval;
-                                    s.pill("Waiting for approval");
+                                s.frame = Some(frame);
+                                s.message = action.label();
+                                s.phase = Phase::Approval;
+                                if !review {
+                                    return s.approve();
                                 }
-                                if let Action::Click { x, y } = action
-                                    && let Some(marker) = &s.marker
-                                {
-                                    marker.update(move |pos, _| *pos = (x, y));
-                                    marker.show();
+                                if let Some(window) = &s.window {
+                                    window.open();
                                 }
+                                s.pill("Review this step in Vexel");
                             }
                         }
                     });
@@ -351,14 +358,18 @@ impl State {
 }
 
 fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
-    if s.preview {
+    if s.fixture {
         return false;
     }
     let mut changed = false;
-    if s.deadline.is_some_and(|until| Instant::now() >= until) {
+    let auto = s.phase == Phase::Listening && s.auto_finish;
+    if auto && s.recording.as_ref().is_some_and(Recording::speech_ended) {
+        s.finish();
+        changed = true;
+    } else if s.deadline.is_some_and(|until| Instant::now() >= until) {
         s.deadline = None;
         if s.phase == Phase::Listening {
-            s.finish();
+            s.reset("Recording timed out. Try again or press Run after speaking.");
         } else {
             s.hide_overlays();
         }
@@ -368,7 +379,9 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
         s.reset("Approval expired. Start again to check the current screen.");
         changed = true;
     }
-    if let Some(until) = s.deadline {
+    if auto && s.phase == Phase::Listening {
+        tx.wake_after(Duration::from_millis(100));
+    } else if let Some(until) = s.deadline {
         tx.wake_after(until.saturating_duration_since(Instant::now()));
     } else if s.phase == Phase::Approval {
         tx.wake_after(Duration::from_millis(250));
@@ -377,26 +390,13 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
 }
 
 fn main() {
-    if std::env::args().any(|a| a == "--pill-preview") {
-        return rune::run(AppSpec::new(
-            "Transcription",
-            pill::SIZE,
-            || pill::Pill {
-                message: "Find the budget in my project notes".to_owned(),
-                active: true,
-                window: None,
-            },
-            pill::view,
-        ));
-    }
     let spec = AppSpec {
-        min_size: Some((540., 480.)),
+        min_size: Some((520., 320.)),
         poll: Some(poll),
         scenes: &[
-            ("ready", |s: &mut State| s.preview = true),
+            ("ready", |s: &mut State| s.fixture = true),
             ("approval", |s| {
-                s.preview = true;
-                s.dry = false;
+                s.fixture = true;
                 s.phase = Phase::Approval;
                 s.task = TextEdit::new("Find the budget in my project notes");
                 s.message = Action::Type {
@@ -405,7 +405,7 @@ fn main() {
                 .label();
             }),
         ],
-        ..AppSpec::new("Vexel", (560., 480.), State::new, view::view)
+        ..AppSpec::new("Vexel", (540., 360.), State::new, view::view)
     };
     if std::env::args().any(|a| {
         matches!(
@@ -428,26 +428,16 @@ fn main() {
         },
     );
     hud.hide();
-    let marker = app.overlay(
-        OverlaySpec::new("Click target", (40., 40.), pill::target).options(rune::OverlayOptions {
-            display: rune::DisplayTarget::Primary,
-            placement: Some(rune::OverlayPlacement::FullScreen),
-            input: rune::OverlayInput::None,
-            ..Default::default()
-        }),
-        (0., 0.),
-    );
-    marker.hide();
+    hud.set_display(rune::DisplayTarget::UnderPointer);
     app.handle().update(move |s, _| {
         s.hud = Some(hud);
-        s.marker = Some(marker);
         s.window = Some(window.clone());
         match Shortcuts::new(move |event| {
             window.update(move |s, tx| {
                 tx.request_poll();
                 match event {
                     Event::Stop => s.stop(),
-                    Event::TalkStart => s.listen(),
+                    Event::TalkStart => s.listen(false),
                     Event::TalkEnd => s.finish(),
                 }
             });
@@ -478,18 +468,31 @@ mod tests {
     }
 
     #[test]
-    fn edit_cancels_the_old_worker_and_discards_approval() {
+    fn stop_cancels_the_old_worker_and_discards_approval() {
         let mut s = State::new();
         s.task = TextEdit::new("Scroll down");
         let old = s.cancel.clone();
-        let mut session = Session::new(s.task.text.to_string(), false);
+        let mut session = Session::new(s.task.text.to_string());
         session.propose(Action::Scroll { lines: 3 }).unwrap();
         s.session = Some(session);
         s.phase = Phase::Approval;
-        s.revise();
+        s.stop();
         assert!(old.load(Ordering::Acquire));
         assert!(s.session.is_none());
         assert_eq!(s.task.text, "Scroll down");
         assert!(s.phase == Phase::Idle);
+    }
+
+    #[test]
+    fn speech_submits_a_new_command_and_reports_unavailable_stop_shortcut() {
+        let mut s = State::new();
+        s.task = TextEdit::new("previous task");
+        s.phase = Phase::Transcribing;
+        s.run_transcript("Open Growth and Partnerships");
+        assert_eq!(s.task.text, "Open Growth and Partnerships");
+        assert!(s.message.contains("stop shortcut"));
+        assert!(s.session.is_none());
+        s.run_transcript("late transcript");
+        assert_eq!(s.task.text, "Open Growth and Partnerships");
     }
 }

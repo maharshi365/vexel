@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+use enigo::{Axis, Button, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 #[cfg(not(target_os = "windows"))]
 use image::codecs::jpeg::JpegEncoder;
 use image::DynamicImage;
@@ -18,6 +18,7 @@ const MAX_SCROLL_STEPS: i32 = 100;
 static DESKTOP: Mutex<()> = Mutex::new(());
 
 pub struct Frame {
+    original: RgbImage,
     pub jpeg: Vec<u8>,
     display: Display,
     image_size: (u32, u32),
@@ -29,7 +30,7 @@ pub struct Frame {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-struct Display {
+pub struct Display {
     id: u32,
     name: String,
     x: i32,
@@ -41,6 +42,28 @@ struct Display {
 }
 
 impl Display {
+    pub fn at_pointer() -> Result<Self, String> {
+        let _dpi = DpiContext::enter()?;
+        ensure_supported_session()?;
+        let (x, y) = pointer()?;
+        Self::read(&Monitor::from_point(x, y).map_err(native_error)?)
+    }
+
+    pub fn label(&self) -> String {
+        if let Some(n) = self.name.strip_prefix(r"\\.\DISPLAY") {
+            format!("Display {n}")
+        } else {
+            self.name.clone()
+        }
+    }
+
+    fn monitor(&self) -> Result<Monitor, String> {
+        let (x, y) = self.point(0.5, 0.5)?;
+        let monitor = Monitor::from_point(x, y).map_err(native_error)?;
+        check_display(self, &Self::read(&monitor)?)?;
+        Ok(monitor)
+    }
+
     fn read(monitor: &Monitor) -> Result<Self, String> {
         let display = Self {
             id: monitor.id().map_err(native_error)?,
@@ -67,7 +90,7 @@ impl Display {
             || self.x.checked_add((self.width - 1) as i32).is_none()
             || self.y.checked_add((self.height - 1) as i32).is_none()
         {
-            return Err("Invalid primary display geometry".into());
+            return Err("Invalid display geometry".into());
         }
         Ok(())
     }
@@ -81,25 +104,37 @@ impl Display {
     }
 }
 
-pub fn capture() -> Result<Frame, String> {
-    observe(true)
+#[cfg(windows)]
+fn pointer() -> Result<(i32, i32), String> {
+    let mut point = windows_sys::Win32::Foundation::POINT::default();
+    // SAFETY: the output pointer refers to a live POINT.
+    if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) } == 0 {
+        return Err("Cannot locate the pointer".into());
+    }
+    Ok((point.x, point.y))
 }
 
-/// Local key and scroll commands need a full-resolution guard but no model image.
-pub fn capture_for_input() -> Result<Frame, String> {
-    observe(false)
+#[cfg(not(windows))]
+fn pointer() -> Result<(i32, i32), String> {
+    Enigo::new(&Settings {
+        open_prompt_to_get_permissions: false,
+        ..Settings::default()
+    })
+    .map_err(native_error)?
+    .location()
+    .map_err(native_error)
 }
 
-fn observe(for_model: bool) -> Result<Frame, String> {
+pub fn capture(display: &Display, for_model: bool) -> Result<Frame, String> {
     let _guard = DESKTOP.lock().map_err(|_| "Desktop lock poisoned")?;
     let _dpi = DpiContext::enter()?;
     ensure_supported_session()?;
     let captured_at = Instant::now();
     let foreground = foreground_identity()?;
-    let (monitor, display) = primary_display()?;
+    let monitor = display.monitor()?;
     let image = capture_rgb(&monitor)?;
-    check_display(&display, &primary_display()?.1)?;
-    check_capture_geometry(&display, image.dimensions())?;
+    check_display(display, &Display::read(&monitor)?)?;
+    check_capture_geometry(display, image.dimensions())?;
     check_foreground(&foreground)?;
     let (content_hash, jpeg, jpeg_hash) = if for_model {
         model_frame(&image)?
@@ -108,10 +143,11 @@ fn observe(for_model: bool) -> Result<Frame, String> {
     };
     Ok(Frame {
         image_size: image.dimensions(),
+        original: image,
         content_hash,
         jpeg_hash,
         jpeg,
-        display,
+        display: display.clone(),
         captured_at,
         used: AtomicBool::new(false),
         foreground,
@@ -123,15 +159,10 @@ impl Frame {
         let _guard = DESKTOP.lock().map_err(|_| "Desktop lock poisoned")?;
         let _dpi = DpiContext::enter()?;
         ensure_supported_session()?;
-        let (monitor, display) = primary_display()?;
-        if self.display != display {
-            return Ok(true);
-        }
+        let monitor = self.display.monitor()?;
         let current = capture_rgb(&monitor)?;
-        check_capture_geometry(&display, current.dimensions())?;
-        if display != primary_display()?.1 {
-            return Ok(true);
-        }
+        check_capture_geometry(&self.display, current.dimensions())?;
+        check_display(&self.display, &Display::read(&monitor)?)?;
         Ok(self.image_size != current.dimensions() || self.content_hash != hash(current.as_raw()))
     }
 
@@ -164,23 +195,25 @@ impl Frame {
                 "Cannot initialize native input (check Accessibility permission on macOS): {error}"
             )
         })?;
-        #[cfg(target_os = "windows")]
-        {
-            let size = input.main_display().map_err(native_error)?;
-            if size != (self.display.width as i32, self.display.height as i32)
-                || self.display.x != 0
-                || self.display.y != 0
-            {
-                return Err("Capture and input display coordinates differ; capture again".into());
+        let monitor = self.display.monitor()?;
+        let current = capture_rgb(&monitor)?;
+        check_capture_geometry(&self.display, current.dimensions())?;
+        if let Action::Click { x, y } = *action {
+            check_target(&self.original, &current, x, y)?;
+        } else {
+            self.check_content(current.dimensions(), hash(current.as_raw()))?;
+        }
+        check_display(&self.display, &Display::read(&monitor)?)?;
+        #[cfg(windows)]
+        if matches!(prepared, Prepared::Type(_) | Prepared::Press(_)) {
+            use windows_sys::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL};
+            // SAFETY: foreground_identity captured this HWND; an invalid HWND yields null.
+            let target =
+                unsafe { MonitorFromWindow(self.foreground.window as _, MONITOR_DEFAULTTONULL) };
+            if target.is_null() || target as usize as u32 != self.display.id {
+                return Err("Focus the app on the selected display and try again.".into());
             }
         }
-
-        let (monitor, display) = primary_display()?;
-        check_display(&self.display, &display)?;
-        let current = capture_rgb(&monitor)?;
-        check_capture_geometry(&display, current.dimensions())?;
-        self.check_content(current.dimensions(), hash(current.as_raw()))?;
-        check_display(&self.display, &primary_display()?.1)?;
         self.check_local()?;
         self.before_input(cancelled)?;
         // Never retry this frame after partial input, even if the backend fails.
@@ -188,10 +221,19 @@ impl Frame {
         match prepared {
             Prepared::Click(x, y) => {
                 self.before_input(cancelled)?;
+                // Enigo's Windows absolute path normalizes to the primary screen.
+                #[cfg(windows)]
+                if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(x, y) } == 0 {
+                    return Err("Cannot move to click target".into());
+                }
+                #[cfg(not(windows))]
                 input
-                    .move_mouse(x, y, Coordinate::Abs)
+                    .move_mouse(x, y, enigo::Coordinate::Abs)
                     .map_err(native_error)?;
                 self.before_input(cancelled)?;
+                if input.location().map_err(native_error)? != (x, y) {
+                    return Err("Pointer moved away from the click target.".into());
+                }
                 input.button(Button::Left, Direction::Click)
             }
             Prepared::Type(mut text) => {
@@ -208,6 +250,11 @@ impl Frame {
             // Enigo defines positive vertical wheel steps as down. The OS
             // controls the number of visible text lines per wheel step.
             Prepared::Scroll(lines) => {
+                let (x, y) = input.location().map_err(native_error)?;
+                check_display(
+                    &self.display,
+                    &Display::read(&Monitor::from_point(x, y).map_err(native_error)?)?,
+                )?;
                 for _ in 0..lines.unsigned_abs() {
                     self.before_input(cancelled)?;
                     input
@@ -245,13 +292,34 @@ impl Frame {
     }
 
     fn check_content(&self, size: (u32, u32), content_hash: [u8; 32]) -> Result<(), String> {
-        // Deliberately fail closed, including animations and blinking cursors.
         // Native desktop APIs cannot make this check atomic with later input.
         if self.image_size != size || self.content_hash != content_hash {
             return Err("Display content changed since capture; capture again".into());
         }
         Ok(())
     }
+}
+
+// Compare the target and surrounding context at native resolution. Unrelated
+// animations elsewhere on the display must not invalidate a stationary button.
+fn check_target(before: &RgbImage, after: &RgbImage, x: f64, y: f64) -> Result<(), String> {
+    use image::GenericImageView;
+    let (w, h) = before.dimensions();
+    if (w, h) != after.dimensions() || w == 0 || h == 0 {
+        return Err("Display dimensions changed; capture again".into());
+    }
+    let x = map_axis(x, 0, w)? as u32;
+    let y = map_axis(y, 0, h)? as u32;
+    let left = x.saturating_sub(128);
+    let top = y.saturating_sub(96);
+    let region = |img: &RgbImage| {
+        img.view(left, top, (x + 129).min(w) - left, (y + 97).min(h) - top)
+            .to_image()
+    };
+    if region(before) != region(after) {
+        return Err("Click target changed; try again.".into());
+    }
+    Ok(())
 }
 
 enum Prepared<'a> {
@@ -306,16 +374,6 @@ fn map_axis(value: f64, origin: i32, extent: u32) -> Result<i32, String> {
         .ok_or_else(|| "Click coordinate overflow".into())
 }
 
-fn primary_display() -> Result<(Monitor, Display), String> {
-    for monitor in Monitor::all().map_err(native_error)? {
-        if monitor.is_primary().map_err(native_error)? {
-            let display = Display::read(&monitor)?;
-            return Ok((monitor, display));
-        }
-    }
-    Err("No primary display found in the native desktop session".into())
-}
-
 fn capture_rgb(monitor: &Monitor) -> Result<RgbImage, String> {
     let image = monitor.capture_image().map_err(|error| {
         format!(
@@ -330,7 +388,7 @@ fn capture_rgb(monitor: &Monitor) -> Result<RgbImage, String> {
 
 fn check_display(expected: &Display, current: &Display) -> Result<(), String> {
     if expected != current {
-        return Err("Primary display or its geometry changed; capture again".into());
+        return Err("Selected display or its geometry changed; capture again".into());
     }
     Ok(())
 }
@@ -701,6 +759,7 @@ mod tests {
 
     fn frame() -> Frame {
         Frame {
+            original: RgbImage::new(1, 1),
             jpeg: vec![1, 2, 3],
             jpeg_hash: hash(&[1, 2, 3]),
             display: display(),
@@ -717,6 +776,17 @@ mod tests {
                 thread: 1,
             },
         }
+    }
+
+    #[test]
+    fn click_guard_ignores_distant_changes_but_rejects_changed_targets() {
+        let before = RgbImage::new(640, 400);
+        let mut after = before.clone();
+        after.put_pixel(639, 399, image::Rgb([1, 2, 3]));
+        assert!(check_target(&before, &after, 0.5, 0.5).is_ok());
+        assert!(check_target(&before, &after, 1., 1.).is_err());
+        after.put_pixel(320, 200, image::Rgb([1, 2, 3]));
+        assert!(check_target(&before, &after, 0.5, 0.5).is_err());
     }
 
     #[test]

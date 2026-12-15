@@ -44,9 +44,8 @@ impl Shortcuts {
         let active = ActiveInstance;
         let manager = GlobalHotKeyManager::new()
             .map_err(|err| format!("Cannot initialize global shortcuts: {err}"))?;
-        let mods = Some(Modifiers::CONTROL | Modifiers::SHIFT);
-        let talk = HotKey::new(mods, Code::Space);
-        let stop = HotKey::new(mods, Code::KeyK);
+        let talk = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::Space);
+        let stop = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyK);
 
         // The library installs its process-wide callback only once. Keep the
         // current registration separate so dropping/recreating it works.
@@ -57,7 +56,7 @@ impl Shortcuts {
         }));
 
         manager.register(talk).map_err(|err| {
-            format!("Cannot register push-to-talk (Ctrl+Shift+Space). Check shortcut conflicts and system permissions: {err}")
+            format!("Cannot register push-to-talk (Ctrl+Alt+Space). Check shortcut conflicts and system permissions: {err}")
         })?;
         if let Err(err) = manager.register(stop) {
             let _ = manager.unregister(talk);

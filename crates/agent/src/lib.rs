@@ -132,7 +132,6 @@ struct Pending {
 
 pub struct Session {
     task: String,
-    dry_run: bool,
     pending: Option<Pending>,
     history: Vec<String>,
     steps: usize,
@@ -142,10 +141,9 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn new(task: String, dry_run: bool) -> Self {
+    pub fn new(task: String) -> Self {
         Self {
             task,
-            dry_run,
             pending: None,
             history: Vec::new(),
             steps: 0,
@@ -215,8 +213,7 @@ impl Session {
     }
 
     pub fn record_success(&mut self, action: &Action) {
-        let prefix = if self.dry_run { "Dry run: " } else { "" };
-        self.history.push(format!("{prefix}{}", action.label()));
+        self.history.push(action.label());
     }
 
     pub fn stop(&mut self) {
@@ -230,7 +227,7 @@ mod tests {
     use super::*;
 
     fn session() -> Session {
-        Session::new("Test task".into(), false)
+        Session::new("Test task".into())
     }
 
     fn press(key: &str) -> Action {
@@ -504,7 +501,7 @@ mod tests {
     }
 
     #[test]
-    fn history_records_success_with_safe_labels_and_dry_run_marker() {
+    fn history_records_success_with_safe_labels() {
         let mut live = session();
         let action = Action::Type {
             text: "a\nb".into(),
@@ -512,10 +509,6 @@ mod tests {
         live.record_success(&action);
         assert_eq!(live.task(), "Test task");
         assert_eq!(live.history(), &[r#"Type "a\nb""#.to_string()]);
-
-        let mut dry = Session::new("Preview".into(), true);
-        dry.record_success(&action);
-        assert_eq!(dry.history(), &[r#"Dry run: Type "a\nb""#.to_string()]);
     }
 
     #[test]
