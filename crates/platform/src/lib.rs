@@ -9,6 +9,9 @@ use vexel_agent::Action;
 use xcap::Monitor;
 
 const MAX_FRAME_AGE: Duration = Duration::from_secs(60);
+const MAX_JPEG_BYTES: usize = 2_000_000;
+const MAX_TYPE_BYTES: usize = 4096;
+const MAX_SCROLL_STEPS: i32 = 100;
 static DESKTOP: Mutex<()> = Mutex::new(());
 
 pub struct Frame {
@@ -19,6 +22,7 @@ pub struct Frame {
     jpeg_hash: [u8; 32],
     captured_at: Instant,
     used: AtomicBool,
+    foreground: Foreground,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -76,15 +80,16 @@ impl Display {
 
 pub fn capture() -> Result<Frame, String> {
     let _guard = DESKTOP.lock().map_err(|_| "Desktop lock poisoned")?;
+    let _dpi = DpiContext::enter()?;
     ensure_supported_session()?;
     let captured_at = Instant::now();
+    let foreground = foreground_identity()?;
     let (monitor, display) = primary_display()?;
     let image = capture_rgb(&monitor)?;
     check_display(&display, &primary_display()?.1)?;
-    let mut jpeg = Vec::new();
-    JpegEncoder::new_with_quality(&mut jpeg, 85)
-        .encode_image(&image)
-        .map_err(|error| format!("JPEG encoding failed: {error}"))?;
+    check_capture_geometry(&display, image.dimensions())?;
+    check_foreground(&foreground)?;
+    let jpeg = encode_bounded_jpeg(&image, MAX_JPEG_BYTES)?;
     Ok(Frame {
         image_size: image.dimensions(),
         content_hash: hash(image.as_raw()),
@@ -93,19 +98,28 @@ pub fn capture() -> Result<Frame, String> {
         display,
         captured_at,
         used: AtomicBool::new(false),
+        foreground,
     })
 }
 
 impl Frame {
     pub fn execute(&self, action: &Action) -> Result<(), String> {
+        self.execute_checked(action, &AtomicBool::new(false))
+    }
+
+    pub fn execute_checked(&self, action: &Action, cancelled: &AtomicBool) -> Result<(), String> {
+        check_cancelled(cancelled)?;
         // Done is a local result, not a desktop action.
         if matches!(action, Action::Done { .. }) {
             return Ok(());
         }
         let prepared = prepare(action, &self.display)?;
         let _guard = DESKTOP.lock().map_err(|_| "Desktop lock poisoned")?;
+        check_cancelled(cancelled)?;
+        let _dpi = DpiContext::enter()?;
         ensure_supported_session()?;
         self.check_local()?;
+        check_foreground(&self.foreground)?;
 
         // Initialize before the final screenshot: permission checks can take time.
         // Do not open a permission dialog that would itself change the desktop.
@@ -132,26 +146,57 @@ impl Frame {
         let (monitor, display) = primary_display()?;
         check_display(&self.display, &display)?;
         let current = capture_rgb(&monitor)?;
+        check_capture_geometry(&display, current.dimensions())?;
         self.check_content(current.dimensions(), hash(current.as_raw()))?;
         check_display(&self.display, &primary_display()?.1)?;
         self.check_local()?;
+        self.before_input(cancelled)?;
         // Never retry this frame after partial input, even if the backend fails.
         self.used.store(true, Ordering::Relaxed);
         match prepared {
             Prepared::Click(x, y) => {
+                self.before_input(cancelled)?;
                 input
                     .move_mouse(x, y, Coordinate::Abs)
                     .map_err(native_error)?;
+                self.before_input(cancelled)?;
                 input.button(Button::Left, Direction::Click)
             }
-            Prepared::Type(text) => input.text(text),
+            Prepared::Type(mut text) => {
+                // Small UTF-8-safe batches keep cancellation responsive without
+                // splitting characters or issuing one backend call per character.
+                while !text.is_empty() {
+                    let end = text.char_indices().nth(32).map_or(text.len(), |(i, _)| i);
+                    self.before_input(cancelled)?;
+                    input.text(&text[..end]).map_err(native_error)?;
+                    text = &text[end..];
+                }
+                Ok(())
+            }
             // Enigo defines positive vertical wheel steps as down. The OS
             // controls the number of visible text lines per wheel step.
-            Prepared::Scroll(lines) => input.scroll(lines, Axis::Vertical),
-            Prepared::Press(key) => input.key(key, Direction::Click),
+            Prepared::Scroll(lines) => {
+                for _ in 0..lines.unsigned_abs() {
+                    self.before_input(cancelled)?;
+                    input
+                        .scroll(lines.signum(), Axis::Vertical)
+                        .map_err(native_error)?;
+                }
+                Ok(())
+            }
+            Prepared::Press(key) => {
+                self.before_input(cancelled)?;
+                input.key(key, Direction::Click)
+            }
             Prepared::Done => return Ok(()),
         }
         .map_err(|error| format!("Native input failed; capture again before retrying: {error}"))
+    }
+
+    fn before_input(&self, cancelled: &AtomicBool) -> Result<(), String> {
+        check_foreground(&self.foreground)?;
+        // Keep this last: foreground inspection may take time.
+        check_cancelled(cancelled)
     }
 
     fn check_local(&self) -> Result<(), String> {
@@ -192,14 +237,19 @@ fn prepare<'a>(action: &'a Action, display: &Display) -> Result<Prepared<'a>, St
             Ok(Prepared::Click(x, y))
         }
         Action::Type { text } => {
-            if text.contains('\0') {
-                return Err("Text must not contain NUL characters".into());
+            if text.len() > MAX_TYPE_BYTES {
+                return Err(format!("Text must not exceed {MAX_TYPE_BYTES} UTF-8 bytes"));
+            }
+            if text.chars().any(char::is_control) {
+                return Err("Text must not contain control characters; use Press for keys".into());
             }
             Ok(Prepared::Type(text))
         }
         Action::Scroll { lines } => {
-            if !(-1000..=1000).contains(lines) {
-                return Err("Scroll must be between -1000 and 1000 wheel steps".into());
+            if !(-MAX_SCROLL_STEPS..=MAX_SCROLL_STEPS).contains(lines) {
+                return Err(format!(
+                    "Scroll must be between -{MAX_SCROLL_STEPS} and {MAX_SCROLL_STEPS} wheel steps"
+                ));
             }
             Ok(Prepared::Scroll(*lines))
         }
@@ -249,6 +299,141 @@ fn capture_rgb(monitor: &Monitor) -> Result<RgbImage, String> {
 fn check_display(expected: &Display, current: &Display) -> Result<(), String> {
     if expected != current {
         return Err("Primary display or its geometry changed; capture again".into());
+    }
+    Ok(())
+}
+
+fn check_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err("Action cancelled before sending input".into());
+    }
+    Ok(())
+}
+
+fn encode_bounded_jpeg(image: &RgbImage, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut reduced;
+    let mut current = image;
+    loop {
+        let mut jpeg = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg, 85)
+            .encode_image(current)
+            .map_err(|error| format!("JPEG encoding failed: {error}"))?;
+        if jpeg.len() <= max_bytes {
+            return Ok(jpeg);
+        }
+        let (width, height) = smaller_dimensions(current.width(), current.height())?;
+        reduced =
+            image::imageops::resize(image, width, height, image::imageops::FilterType::Triangle);
+        current = &reduced;
+    }
+}
+
+fn smaller_dimensions(width: u32, height: u32) -> Result<(u32, u32), String> {
+    let longest = width.max(height);
+    if longest <= 1 || width == 0 || height == 0 {
+        return Err("Cannot fit JPEG within the byte limit".into());
+    }
+    let target = (u64::from(longest) * 3 / 4).max(1) as u32;
+    let scaled = |dimension| {
+        ((u64::from(dimension) * u64::from(target) + u64::from(longest) / 2) / u64::from(longest))
+            .max(1) as u32
+    };
+    Ok((scaled(width), scaled(height)))
+}
+
+// xcap uses DEVMODE physical pixels on Windows, but display points on macOS.
+// A Windows per-monitor-aware thread keeps GDI capture and Enigo in the same
+// physical coordinate space. Never apply scale_factor a second time.
+fn check_capture_geometry(display: &Display, size: (u32, u32)) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    if size != (display.width, display.height) {
+        return Err("Windows capture does not match physical display dimensions".into());
+    }
+    let _ = (display, size);
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+struct DpiContext(windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT);
+
+#[cfg(target_os = "windows")]
+impl DpiContext {
+    fn enter() -> Result<Self, String> {
+        use windows_sys::Win32::UI::HiDpi::{
+            SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        };
+        // SAFETY: changes only this calling thread; Drop restores its context.
+        let previous =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        if previous.is_null() {
+            return Err(format!(
+                "Cannot establish physical Windows coordinates: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(Self(previous))
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for DpiContext {
+    fn drop(&mut self) {
+        // SAFETY: the saved context came from this thread on entry.
+        unsafe {
+            windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(self.0);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+struct DpiContext;
+
+#[cfg(not(target_os = "windows"))]
+impl DpiContext {
+    fn enter() -> Result<Self, String> {
+        Ok(Self)
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct Foreground {
+    #[cfg(target_os = "windows")]
+    window: usize,
+    #[cfg(target_os = "windows")]
+    process: u32,
+    #[cfg(target_os = "windows")]
+    thread: u32,
+}
+
+fn foreground_identity() -> Result<Foreground, String> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowThreadProcessId,
+        };
+        // SAFETY: no ownership is taken; process is a valid output pointer.
+        let window = unsafe { GetForegroundWindow() };
+        if window.is_null() {
+            return Err("No Windows foreground window; capture again".into());
+        }
+        let mut process = 0;
+        let thread = unsafe { GetWindowThreadProcessId(window, &mut process) };
+        if thread == 0 || process == 0 {
+            return Err("Cannot identify Windows foreground window; capture again".into());
+        }
+        Ok(Foreground {
+            window: window as usize,
+            process,
+            thread,
+        })
+    }
+    #[cfg(not(target_os = "windows"))]
+    Ok(Foreground {})
+}
+
+fn check_foreground(expected: &Foreground) -> Result<(), String> {
+    if &foreground_identity()? != expected {
+        return Err("Foreground window changed since capture; capture again".into());
     }
     Ok(())
 }
@@ -307,6 +492,14 @@ mod tests {
             content_hash: hash(&[10, 20, 30]),
             captured_at: Instant::now(),
             used: AtomicBool::new(false),
+            foreground: Foreground {
+                #[cfg(target_os = "windows")]
+                window: 1,
+                #[cfg(target_os = "windows")]
+                process: 1,
+                #[cfg(target_os = "windows")]
+                thread: 1,
+            },
         }
     }
 
@@ -407,9 +600,95 @@ mod tests {
             prepare(&Action::Scroll { lines: -3 }, &display()).unwrap(),
             Prepared::Scroll(-3)
         ));
-        for lines in [i32::MIN, -1001, 1001, i32::MAX] {
+        for lines in [i32::MIN, -101, 101, i32::MAX] {
             assert!(prepare(&Action::Scroll { lines }, &display()).is_err());
         }
+    }
+
+    #[test]
+    fn bounds_typing_and_blocks_control_characters() {
+        for text in ["\0", "\t", "\n", "\r", "\u{1b}", "\u{7f}", "\u{85}"] {
+            assert!(prepare(&Action::Type { text: text.into() }, &display()).is_err());
+        }
+        for text in [
+            "a".repeat(MAX_TYPE_BYTES + 1),
+            "é".repeat(MAX_TYPE_BYTES / 2 + 1),
+        ] {
+            assert!(prepare(&Action::Type { text }, &display()).is_err());
+        }
+        let action = Action::Type {
+            text: "é".repeat(MAX_TYPE_BYTES / 2),
+        };
+        assert!(
+            matches!(prepare(&action, &display()).unwrap(), Prepared::Type(text)
+            if text == "é".repeat(MAX_TYPE_BYTES / 2))
+        );
+        for lines in [-MAX_SCROLL_STEPS, MAX_SCROLL_STEPS] {
+            assert!(
+                matches!(prepare(&Action::Scroll { lines }, &display()).unwrap(),
+                Prepared::Scroll(actual) if actual == lines)
+            );
+        }
+    }
+
+    #[test]
+    fn cancelled_action_stops_before_any_desktop_access() {
+        let frame = frame();
+        let cancelled = AtomicBool::new(true);
+        let error = frame
+            .execute_checked(&Action::Click { x: 0.5, y: 0.5 }, &cancelled)
+            .unwrap_err();
+        assert!(error.contains("cancelled"));
+        assert!(!frame.used.load(Ordering::Relaxed));
+        cancelled.store(false, Ordering::Release);
+        assert!(check_cancelled(&cancelled).is_ok());
+        cancelled.store(true, Ordering::Release);
+        assert!(check_cancelled(&cancelled).is_err());
+    }
+
+    #[test]
+    fn downsizing_preserves_aspect_ratio_and_always_makes_progress() {
+        assert_eq!(smaller_dimensions(400, 200).unwrap(), (300, 150));
+        assert_eq!(smaller_dimensions(200, 400).unwrap(), (150, 300));
+        assert_eq!(smaller_dimensions(1, 4).unwrap(), (1, 3));
+        assert_eq!(smaller_dimensions(2, 1).unwrap(), (1, 1));
+        assert!(smaller_dimensions(1, 1).is_err());
+        assert!(smaller_dimensions(0, 2).is_err());
+    }
+
+    #[test]
+    fn jpeg_budget_downsizes_and_preserves_aspect_ratio() {
+        let mut state = 12345u32;
+        let image = RgbImage::from_fn(128, 64, |_, _| {
+            let mut pixel = [0; 3];
+            for value in &mut pixel {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                *value = state as u8;
+            }
+            image::Rgb(pixel)
+        });
+        let full = encode_bounded_jpeg(&image, MAX_JPEG_BYTES).unwrap();
+        assert!(full.len() > 2048);
+        let bounded = encode_bounded_jpeg(&image, 2048).unwrap();
+        assert!(bounded.len() <= 2048);
+        let decoded = image::load_from_memory(&bounded).unwrap();
+        assert!(decoded.width() < 128);
+        assert!(decoded.height() < 64);
+        assert!(decoded.width().abs_diff(decoded.height() * 2) <= 1);
+        assert!(encode_bounded_jpeg(&image, 1).is_err());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_mapping_uses_physical_pixels_without_applying_dpi_scale_twice() {
+        let mut display = display();
+        display.x = 0;
+        display.y = 0;
+        assert!(check_capture_geometry(&display, (1920, 1080)).is_ok());
+        assert!(check_capture_geometry(&display, (960, 540)).is_err());
+        assert_eq!(display.point(1.0, 1.0).unwrap(), (1919, 1079));
     }
 
     #[test]
