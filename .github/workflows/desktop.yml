@@ -1,0 +1,91 @@
+name: Desktop
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  desktop:
+    name: Desktop (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            binary: vexel
+          - os: macos-15
+            target: aarch64-apple-darwin
+            binary: vexel
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            binary: vexel.exe
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            pkg-config clang libclang-dev \
+            libasound2-dev libdbus-1-dev libpipewire-0.3-dev \
+            libegl1-mesa-dev libgl1-mesa-dev libvulkan-dev \
+            libwayland-dev libx11-dev libxcb1-dev libxdo-dev \
+            libxext-dev libxfixes-dev libxi-dev libxrandr-dev \
+            libxtst-dev libxkbcommon-dev libxkbcommon-x11-dev
+
+      - name: Install repository Rust toolchain
+        run: |
+          rustup show
+          rustup target add ${{ matrix.target }}
+          rustc --version
+          cargo --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: desktop-${{ matrix.target }}
+
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
+
+      - name: Check desktop and workspace targets
+        run: cargo check --workspace --all-targets --locked --target ${{ matrix.target }}
+
+      - name: Lint desktop and workspace targets
+        run: cargo clippy --workspace --all-targets --locked --target ${{ matrix.target }} -- -D warnings
+
+      - name: Test workspace
+        run: cargo test --workspace --locked --target ${{ matrix.target }}
+
+      - name: Build desktop release binary
+        run: cargo build --release --locked --package vexel --bin vexel --target ${{ matrix.target }}
+
+      - name: Archive desktop binary
+        run: tar -czf vexel-${{ matrix.target }}.tar.gz -C target/${{ matrix.target }}/release ${{ matrix.binary }}
+
+      - name: Upload desktop artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vexel-${{ matrix.target }}
+          path: vexel-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+          retention-days: 14
