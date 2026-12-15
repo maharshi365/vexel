@@ -3813,6 +3813,7 @@ name = "vexel-shortcuts"
 version = "0.1.0"
 dependencies = [
  "global-hotkey",
+ "serde_json",
  "x11rb",
 ]
 

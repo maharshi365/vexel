@@ -1,19 +1,12 @@
 use std::{
-    env,
     io::Cursor,
     sync::{Arc, Mutex},
-    time::Duration,
 };
 
-use base64::{engine::general_purpose::STANDARD, Engine};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use reqwest::{
-    blocking::Client as HttpClient,
-    header::{HeaderValue, AUTHORIZATION},
-    redirect::Policy,
-    Url,
-};
-use serde::{Deserialize, Serialize};
+
+mod http;
+pub use http::Client;
 
 const MAX_SECONDS: usize = 60;
 const MAX_SAMPLES: usize = 2_880_000;
@@ -180,155 +173,9 @@ fn encode_wav(samples: &[i16], sample_rate: u32) -> Result<Vec<u8>, String> {
     Ok(output.into_inner())
 }
 
-pub struct Client {
-    http: HttpClient,
-    base_url: Url,
-}
-
-impl Client {
-    pub fn from_env() -> Result<Self, String> {
-        let url = match env::var("VEXEL_URL") {
-            Ok(url) => url,
-            Err(env::VarError::NotPresent) => "http://localhost:3000".into(),
-            Err(error) => return Err(format!("Cannot read VEXEL_URL: {error}")),
-        };
-        let base_url = parse_base_url(&url)?;
-        let token = env::var("VEXEL_TOKEN").map_err(|_| "VEXEL_TOKEN must be set".to_string())?;
-        if token.trim().is_empty() {
-            return Err("VEXEL_TOKEN must not be empty".into());
-        }
-        let mut authorization = HeaderValue::from_str(&format!("Bearer {token}"))
-            .map_err(|_| "VEXEL_TOKEN contains invalid header characters".to_string())?;
-        authorization.set_sensitive(true);
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert(AUTHORIZATION, authorization);
-        let http = HttpClient::builder()
-            .default_headers(headers)
-            .redirect(Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(120))
-            .build()
-            .map_err(|error| format!("Cannot create HTTP client: {error}"))?;
-        Ok(Self { http, base_url })
-    }
-
-    pub fn transcribe(&self, wav: Vec<u8>) -> Result<String, String> {
-        #[derive(Deserialize)]
-        struct Transcript {
-            text: String,
-        }
-        let response = self
-            .http
-            .post(self.endpoint("api/transcribe")?)
-            .header(reqwest::header::CONTENT_TYPE, "audio/wav")
-            .body(wav)
-            .send()
-            .map_err(|error| format!("Transcription request failed: {error}"))?;
-        check_response(response)?
-            .json::<Transcript>()
-            .map(|result| result.text)
-            .map_err(|error| format!("Invalid transcription response: {error}"))
-    }
-
-    pub fn plan(
-        &self,
-        task: &str,
-        jpeg: &[u8],
-        history: &[String],
-    ) -> Result<vexel_agent::Action, String> {
-        #[derive(Serialize)]
-        struct PlanRequest<'a> {
-            task: &'a str,
-            image: String,
-            history: &'a [String],
-        }
-        let response = self
-            .http
-            .post(self.endpoint("api/plan")?)
-            .json(&PlanRequest {
-                task,
-                image: STANDARD.encode(jpeg),
-                history,
-            })
-            .send()
-            .map_err(|error| format!("Planning request failed: {error}"))?;
-        check_response(response)?
-            .json()
-            .map_err(|error| format!("Invalid planning response: {error}"))
-    }
-
-    fn endpoint(&self, path: &str) -> Result<Url, String> {
-        self.base_url
-            .join(path)
-            .map_err(|error| format!("Invalid API endpoint: {error}"))
-    }
-}
-
-fn parse_base_url(value: &str) -> Result<Url, String> {
-    let mut url = Url::parse(value).map_err(|error| format!("Invalid VEXEL_URL: {error}"))?;
-    let loopback = match url.host() {
-        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        None => return Err("VEXEL_URL must have a host".into()),
-    };
-    if url.scheme() != "https" && !(url.scheme() == "http" && loopback) {
-        return Err("VEXEL_URL must use HTTPS, except HTTP on loopback addresses".into());
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err("VEXEL_URL must not contain credentials; use VEXEL_TOKEN".into());
-    }
-    if url.query().is_some() || url.fragment().is_some() {
-        return Err("VEXEL_URL must not contain a query or fragment".into());
-    }
-    if !url.path().ends_with('/') {
-        url.set_path(&format!("{}/", url.path()));
-    }
-    Ok(url)
-}
-
-fn check_response(
-    response: reqwest::blocking::Response,
-) -> Result<reqwest::blocking::Response, String> {
-    if !response.status().is_success() {
-        return Err(format!("Vexel server returned HTTP {}", response.status()));
-    }
-    Ok(response)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn rejects_insecure_remote_urls() {
-        for url in [
-            "http://example.com",
-            "http://192.168.1.1",
-            "http://localhost.example.com",
-            "ftp://localhost",
-            "https://user:password@example.com",
-            "https://example.com?token=secret",
-        ] {
-            assert!(parse_base_url(url).is_err(), "{url}");
-        }
-    }
-
-    #[test]
-    fn accepts_tls_and_loopback_with_base_paths() {
-        for url in [
-            "https://example.com/vexel",
-            "http://localhost:3000/vexel",
-            "http://127.0.0.1:3000/vexel",
-            "http://[::1]:3000/vexel",
-        ] {
-            let base = parse_base_url(url).unwrap();
-            assert_eq!(
-                base.join("api/plan").unwrap().as_str(),
-                format!("{url}/api/plan")
-            );
-        }
-    }
 
     #[test]
     fn capture_downmixes_and_enforces_limit() {
